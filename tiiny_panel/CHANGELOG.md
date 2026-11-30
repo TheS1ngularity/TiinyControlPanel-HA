@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.5.0-ha1
+- Tiiny Control Panel 1.5.0. What's new in the panel: https://github.com/0xStian/tiiny-control-panel/releases/tag/v1.5.0
+
 ## 1.4.3-ha1
 - Tiiny Control Panel 1.4.3. What's new in the panel: https://github.com/0xStian/tiiny-control-panel/releases/tag/v1.4.3
 - The panel now reads request bodies sent in chunks and lets apps on other machines reach the gateway by any IP

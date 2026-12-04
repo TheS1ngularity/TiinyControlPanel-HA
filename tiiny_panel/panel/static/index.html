@@ -47,7 +47,7 @@
         <button class="btn ghost" id="activity-btn" type="button" title="Activity log: every command this page ran">
           <span class="icon-slot" data-icon="list"></span><span>Activity</span><span class="count err" id="activity-count" hidden>0</span>
         </button>
-        <button class="btn ghost icon-only" id="theme-btn" type="button" title="Theme"></button>
+        <button class="btn ghost icon-only" id="theme-btn" type="button" title="Theme" aria-label="Theme"></button>
       </div>
     </header>
     <main class="view" id="view" tabindex="-1"></main>
@@ -59,7 +59,7 @@
     <h2>Activity</h2>
     <div class="row gap-sm">
       <button class="btn sm ghost" id="activity-clear" type="button">Clear</button>
-      <button class="btn sm ghost icon-only" id="activity-close" type="button" title="Close"></button>
+      <button class="btn sm ghost icon-only" id="activity-close" type="button" title="Close" aria-label="Close the activity log"></button>
     </div>
   </header>
   <p class="muted drawer-sub">Every <code>tiiny</code> command this page ran, newest first. Click one to see its output.</p>

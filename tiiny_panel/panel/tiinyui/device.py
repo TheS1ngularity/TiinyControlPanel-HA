@@ -206,6 +206,63 @@ def device_json(info, service, method, path, *, body=None, timeout=10):
     return out
 
 
+# TiinyOS 0.1.56 and later (the update of late November 2026) have a new system service without /api/v1/sys/status.
+# Their CPU and memory are in the model service's /api/v1/npu/status, their disk in /api/v1/sys/storage.
+_NO_SYS_STATUS = {}   # device address -> when it last answered 404 to /api/v1/sys/status
+_STORAGE = {}         # device address -> (when asked, {"total_bytes", "used_bytes"} or None)
+SYS_RECHECK = 3600    # a device without the old status is asked again after this long (it may have been rolled back)
+STORAGE_EVERY = 60    # the storage answer takes the device up to a second: asked once a minute at most
+
+
+def sys_status(info, timeout=10) -> dict:
+    """/api/v1/sys/status, as device_json gives it. A device that has no such route (TiinyOS 0.1.56 and later) says so
+    with "gone": True and is not asked again for an hour."""
+    addr = info.get("address")
+    if time.time() - _NO_SYS_STATUS.get(addr, 0) < SYS_RECHECK:
+        return {"ok": False, "status": 404, "json": None, "gone": True}
+    out = device_json(info, "core", "GET", "/api/v1/sys/status", timeout=timeout)
+    if out.get("status") == 404:
+        _NO_SYS_STATUS[addr] = time.time()
+        out = {"ok": False, "status": 404, "json": None, "gone": True}
+    else:
+        _NO_SYS_STATUS.pop(addr, None)
+    return out
+
+
+def disk_usage(info, timeout=8):
+    """{"total_bytes", "used_bytes"} of the device's storage, from /api/v1/sys/storage, or None. TiinyOS 0.1.56 and
+    later wrap the numbers in "data"; older ones have them at the top."""
+    addr = info.get("address")
+    at, kept = _STORAGE.get(addr, (0, None))
+    if time.time() - at < STORAGE_EVERY:
+        return kept
+    r = device_json(info, "core", "GET", "/api/v1/sys/storage", timeout=timeout)
+    disk = disk_of(r.get("json") if r.get("ok") else None)
+    _STORAGE[addr] = (time.time(), disk)
+    return disk
+
+
+def disk_of(j):
+    """{"total_bytes", "used_bytes"} out of the answer of /api/v1/sys/storage (either shape), or None."""
+    d = j.get("data") if isinstance(j, dict) and isinstance(j.get("data"), dict) else j
+    if isinstance(d, dict):
+        total, used = d.get("total_bytes"), d.get("used_bytes")
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (total, used)) and total > 0:
+            return {"total_bytes": total, "used_bytes": used}
+    return None
+
+
+def core_up(info, timeout=8) -> bool:
+    """Is the device's core service answering? False when it's off, unreachable, restarting or locked. Asked of the
+    model service's NPU report, which every TiinyOS has. (Until 1.5.0 the panel asked /api/v1/sys/status here, which
+    TiinyOS 0.1.56 and later no longer have: reviews and routines took such a device for gone.)"""
+    try:
+        status, _, _ = call(info, "core", "GET", "/api/v1/npu/status", timeout=timeout)
+    except DeviceError:
+        return False
+    return 200 <= status < 300
+
+
 def multipart_body(form, runtime):
     """Build a streamed multipart/form-data body from fields and uploaded files (ids in the runtime registry)."""
     if not isinstance(form, dict):

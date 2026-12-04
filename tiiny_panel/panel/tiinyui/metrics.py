@@ -140,7 +140,7 @@ class Metrics:
         info = self.devconn.resolve()
         if not info.get("address"):
             return
-        sys_ = device.device_json(info, "core", "GET", "/api/v1/sys/status", timeout=4)
+        sys_ = device.sys_status(info, timeout=4)          # (TiinyOS 0.1.56 and later have none: the NPU report below has CPU and RAM)
         npu = device.device_json(info, "core", "GET", "/api/v1/npu/status", timeout=4)
         run = device.device_json(info, "core", "GET", "/v1/models", timeout=4)
         if not sys_["ok"] and not npu["ok"]:

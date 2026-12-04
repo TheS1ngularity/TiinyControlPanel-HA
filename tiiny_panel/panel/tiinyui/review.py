@@ -32,11 +32,7 @@ class DeviceGone(Exception):
 
 def device_up(info) -> bool:
     """Is the device's core service answering? False when it's off, unreachable, restarting or locked."""
-    try:
-        status, _, _ = device.call(info, "core", "GET", "/api/v1/sys/status", timeout=8)
-    except DeviceError:
-        return False
-    return 200 <= status < 300
+    return device.core_up(info)
 
 
 WATCH_EVERY = 30  # seconds between "is the device still there?" checks while a request runs

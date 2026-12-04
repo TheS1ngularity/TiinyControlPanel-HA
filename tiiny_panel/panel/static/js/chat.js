@@ -645,8 +645,15 @@ function viewChat(root, ctx) {
     if (m.meta?.stopped) meta.push('stopped');
     if (m.meta?.finish === 'length') meta.push('cut off (length limit)');
     const thinkingNow = live && !answer;
-    const think = reasoning ? h('details', {class: 'think', open: ThinkOpen.has(m) ? ThinkOpen.get(m) : thinkingNow},
-      h('summary', {onclick: e => ThinkOpen.set(m, !e.currentTarget.parentElement.open)}, icon('chevron'),
+    /* The box is open while the model thinks and closes when the answer begins. Close it while it thinks and the
+       panel remembers: later replies think with the box closed, until you open one while it thinks. */
+    const think = reasoning ? h('details', {class: 'think', open: ThinkOpen.has(m) ? ThinkOpen.get(m) : (thinkingNow && !chatPrefs().thinkClosed)},
+      h('summary', {title: thinkingNow ? 'Close it and later replies think with the box closed; open it and they show their thoughts again' : undefined,
+        onclick: e => {
+          const open = !e.currentTarget.parentElement.open;
+          ThinkOpen.set(m, open);
+          if (m.pending && !splitThinking(m).answer) chatPrefs({thinkClosed: !open});
+        }}, icon('chevron'),
         h('span', {class: 'think-label'}, thinkingNow ? 'Thinking…' : 'Thought process')),
       h('div', {class: 'think-body'}, reasoning)) : null;
     const shownSources = sources.filter(s => cited.has(s.n));

@@ -754,12 +754,14 @@ def _device_status(a, ctx):
         now = ctx.env.right_now(info, npu_j, inst_j) if ctx.env.right_now else None
     except Exception:  # noqa: BLE001 - only a description
         now = None
-    mem, disk = sys_j.get("memory") or {}, sys_j.get("disk") or {}
+    # TiinyOS 0.1.56 and later have no system status: the disk is then in the storage report, RAM (in percent) in the NPU report
+    mem, disk = sys_j.get("memory") or {}, sys_j.get("disk") or (device.disk_of(get("core", "/api/v1/sys/storage")) if not sys_j else None) or {}
+    ram_pct = (npu_j.get("memory") or {}).get("usage_percent")
     npu_info = npu_j.get("npu") or {}
     lines = [f"Device: {(dev_j or {}).get('device_name') or 'Tiiny'} at {info.get('address')}",
              f"NPU memory (where models are loaded): {used / 1024:.1f} of {total / 1024:.1f} GB in use ({round(used / total * 100)}%)" if used is not None and total else "",
              f"NPU compute: {round(num(d0.get('util_percent')))}%" if num(d0.get("util_percent")) is not None else "",
-             f"RAM: {fmt_bytes(mem.get('used_bytes'))} of {fmt_bytes(mem.get('total_bytes'))}" if mem else "",
+             f"RAM: {fmt_bytes(mem.get('used_bytes'))} of {fmt_bytes(mem.get('total_bytes'))}" if mem else (f"RAM: {round(ram_pct)}% in use" if isinstance(ram_pct, (int, float)) else ""),
              f"Disk: {fmt_bytes(disk.get('used_bytes'))} of {fmt_bytes(disk.get('total_bytes'))}" if disk else "",
              f"Loaded models: {'; '.join(loaded) or 'none'}",
              f"Running now: {describe_now(now)}",

@@ -349,6 +349,7 @@ class Gateway:
         """names: the host names the listener for other computers answers besides IP addresses (server mode's)."""
         self.devconn, self.settings, self.apps = devconn, settings, apps
         self.tls, self.lan_ip, self.mcp, self.verbose = tls or {}, lan_ip, mcp, verbose
+        self.metrics = None   # set by the panel: the Speed card then also counts the replies passed on for apps
         self.names = frozenset(names)
         self.lock = threading.Lock()
         self.servers = {"local": None, "lan": None}
@@ -788,6 +789,7 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
             with npu.use(model, policy=app.get("policy") or "fits", requester=app["name"], unload_after=app.get("unload_after"), why=app["name"]):
                 with activity.track(path, model, title=app["name"]):
                     USAGE.touch(model)
+                    timing = {"model": model, "sent": time.time()} if kind == "chat" and not path.endswith("/count_tokens") else None
                     conn, resp = device.device_open(info, "core", "POST", path_qs, body=body, headers=headers, timeout=900)
                     try:
                         reloaded = False
@@ -803,8 +805,10 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
                                 body = json.dumps(req).encode()
                             else:
                                 return self.relay_bytes(resp.status, resp, peek, app, family)
+                            if timing:
+                                timing["sent"] = time.time()
                             conn, resp = device.device_open(info, "core", "POST", path_qs, body=body, headers=headers, timeout=900)
-                        self.relay(resp, app, family)
+                        self.relay(resp, app, family, timing)
                     finally:
                         conn.close()
 
@@ -812,8 +816,9 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         data += resp.read()
         self.send_raw(status, data, resp.headers.get("Content-Type") or "application/json")
 
-    def relay(self, resp, app, family):
-        """Send the device's answer on as it arrives, counting the tokens on the way."""
+    def relay(self, resp, app, family, timing=None):
+        """Send the device's answer on as it arrives, counting the tokens on the way. With `timing` (a chat reply:
+        its model and when it was asked for), a streamed answer's speed goes to the Speed card like a chat's own."""
         ctype = resp.headers.get("Content-Type") or "application/octet-stream"
         length = resp.headers.get("Content-Length")
         streaming = length is None
@@ -832,10 +837,13 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         textual = "json" in ctype or "event-stream" in ctype or "ndjson" in ctype
         tail = b""
         read = getattr(resp, "read1", None) or resp.read
+        t_first = None
         while True:
             chunk = read(65536)
             if not chunk:
                 break
+            if t_first is None:
+                t_first = time.time()
             self.wfile.write(chunk)
             if streaming:
                 self.wfile.flush()
@@ -852,6 +860,13 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
                 tin, tout = max(tin, a), max(tout, b)
         if 200 <= resp.status < 300 and (tin or tout):
             self.server.gateway.apps.touch(app, None, tin, tout)
+        metrics = self.server.gateway.metrics
+        if timing and metrics is not None and streaming and 200 <= resp.status < 300 and tout > 1 and t_first is not None:
+            try:   # measured as for a chat in the panel: from the first piece of the answer to its end
+                gen = time.time() - t_first
+                metrics.record_speed(timing["model"], max(0.0, t_first - timing["sent"]), (tout - 1) / gen if gen > 0.2 else None, tout)
+            except Exception:  # noqa: BLE001 - measuring must never break an answer
+                pass
 
     @staticmethod
     def _line_usage(line: bytes) -> tuple:

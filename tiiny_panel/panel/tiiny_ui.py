@@ -889,9 +889,15 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
     def api_session(self):
         """Swap a signed-in browser's credential for this run's session token."""
         origin = self.headers.get("Origin")
-        if origin and urllib.parse.urlsplit(origin).netloc.lower() not in self.allowed_hosts():
-            self.close_connection = True
-            return self.send_json(403, {"error": "Cross-origin request refused"})
+        if origin:
+            # only the panel's own page may ask. On this computer that is one of its local names; started with --host
+            # it is whatever address the browser reached it by (until 1.5.0 only the local names passed here, so the
+            # sign-in link the panel prints for --host could never work)
+            asked = urllib.parse.urlsplit(origin).netloc.lower()
+            own = self.allowed_hosts() if self.server.check_host else {(self.headers.get("Host") or "").strip().lower()}
+            if not asked or asked not in own:
+                self.close_connection = True
+                return self.send_json(403, {"error": "Cross-origin request refused"})
         if not BROWSER.check_credential(self.headers.get("X-Tiiny-Credential") or "", self.server.server_address[1]):
             self.close_connection = True
             return self.send_json(401, {"error": "This browser isn't signed in to the panel. Open it from your app menu, "
@@ -1041,14 +1047,16 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         info = DEVCONN.resolve()
         jobs = {
             "device": ("discovery", "GET", "/device.json", None),
-            "sys": ("core", "GET", "/api/v1/sys/status", None),
             "npu": ("core", "GET", "/api/v1/npu/status", None),
             "running": ("core", "GET", "/v1/models", None),
             "instances": ("core", "GET", "/api/v1/models/running", None),
             "account": ("auth", "POST", "/api/v1/connect", {}),
         }
         futures = {name: POOL.submit(device_json, info, *job[:3], body=job[3], timeout=8) for name, job in jobs.items()}
+        futures["sys"] = POOL.submit(device.sys_status, info, 8)
         out = {name: f.result() for name, f in futures.items()}
+        if out["sys"].get("gone"):          # TiinyOS 0.1.56 and later have no system status: CPU and RAM are in "npu", the disk is asked of the storage report
+            out["disk"] = device.disk_usage(info)
         out["conn"] = DeviceConn.public(info)
         out["now"] = self.right_now(info, out)
         out["borrowed"] = METRICS.borrowed_status()
@@ -2358,6 +2366,7 @@ def main():
     GATEWAY = gateway.Gateway(DEVCONN, SETTINGS, apps, tls=TLS, verbose=VERBOSE,
                               lan_ip=lambda: lan_ip_towards(DEVCONN.resolve().get("address") or ""), names=SERVER["names"],
                               mcp=mcp.Server(tools.Toolbox(DEVCONN, SETTINGS, GALLERY, RT, apps=apps)).handle)
+    GATEWAY.metrics = METRICS   # the Speed card also counts replies passed on for apps
     GATEWAY.apply()
     gw = GATEWAY.status()
     ROUTINES.start()

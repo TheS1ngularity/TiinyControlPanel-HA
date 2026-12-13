@@ -1,15 +1,24 @@
 name: New panel release
 
 # Twice a week (Monday and Thursday 22:17 UTC, which is 22:17 in Irish winter time and 23:17 in summer): is there a newer release of the upstream Tiiny Control Panel than the copy in tiiny_panel/panel/?
-# If so, copy it in, test the Home Assistant edits against it, and open a pull request. Nothing is published
-# until a person merges that pull request. If the edits no longer fit, the pull request is opened as a draft
-# with the test output, so someone can adjust tiiny_panel/ha/patch_for_ha.py.
+# If so, copy it in, test the Home Assistant edits against it, and open a pull request.
+# tools/review_update.py then decides: when the tests passed and nothing sensitive changed (sign-in, gateway,
+# device login, commands, files, the image, new modules or web hosts), the pull request is merged here, which
+# publishes the new add-on version. Otherwise it waits for a person; a failed test opens it as a draft so someone
+# can adjust tiiny_panel/ha/patch_for_ha.py. Either way Home Assistant is told (see tools/notify_ha.sh), and a pull
+# request still waiting after 3 days is announced again on every run.
 #
 # Needs: Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to create and approve pull requests".
+# Optional: the secret HA_WEBHOOK_URL, the address of a Home Assistant webhook trigger. Without it nobody is told.
 on:
   schedule:
     - cron: "17 22 * * 1,4"
   workflow_dispatch:
+    inputs:
+      test_notify:
+        description: "Only send a test notification to Home Assistant"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -21,6 +30,7 @@ env:
 
 jobs:
   check:
+    if: ${{ !inputs.test_notify }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -73,9 +83,20 @@ jobs:
           python tests/smoke.py --browser 2>&1 | tee "$RUNNER_TEMP/test.log"
           docker build -t tiiny-panel-ha tiiny_panel 2>&1 | tail -20 | tee -a "$RUNNER_TEMP/test.log"
 
+      - name: Decide whether a person must look
+        if: steps.v.outputs.update == 'yes'
+        id: review
+        env:
+          RESULT: ${{ steps.test.outcome }}
+        run: |
+          git add -A
+          python3 tools/review_update.py --tests "$RESULT" --summary "$RUNNER_TEMP/review.md"
+
       - name: Open a pull request
         if: steps.v.outputs.update == 'yes'
+        id: pr
         env:
+          TAG: ${{ steps.v.outputs.tag }}
           LATEST: ${{ steps.v.outputs.latest }}
           CURRENT: ${{ steps.v.outputs.current }}
           BRANCH: ${{ steps.v.outputs.branch }}
@@ -97,6 +118,13 @@ jobs:
               echo "**Automated checks FAILED.** The Home Assistant edits probably no longer fit this release. Adjust \`tiiny_panel/ha/patch_for_ha.py\` on this branch before merging."
             fi
             echo
+            cat "$RUNNER_TEMP/review.md"
+            echo "<details><summary>Upstream release notes</summary>"
+            echo
+            gh api "repos/$UPSTREAM/releases/tags/$TAG" --jq .body 2>/dev/null | head -80 || echo "(could not read them)"
+            echo
+            echo "</details>"
+            echo
             echo "Before merging:"
             echo "- [ ] Read the diff of \`tiiny_ui.py\` around sign-in and of \`tiinyui/gateway.py\`: a passing check shows the edits still match the text, not that the result is still safe."
             echo "- [ ] If \`panel/Dockerfile.upstream\` changed, make the same change in \`tiiny_panel/Dockerfile\`."
@@ -113,4 +141,56 @@ jobs:
           } > "$RUNNER_TEMP/body.md"
           draft=""
           [ "$RESULT" = "success" ] || draft="--draft"
-          gh pr create $draft --base main --head "$BRANCH" --title "Tiiny Control Panel $LATEST" --body-file "$RUNNER_TEMP/body.md"
+          url="$(gh pr create $draft --base main --head "$BRANCH" --title "Tiiny Control Panel $LATEST" --body-file "$RUNNER_TEMP/body.md")"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Merge it when nothing sensitive changed
+        if: steps.v.outputs.update == 'yes' && steps.review.outputs.decision == 'merge'
+        env:
+          URL: ${{ steps.pr.outputs.url }}
+        run: gh pr merge "$URL" --merge --delete-branch
+
+      - name: Tell Home Assistant
+        if: steps.v.outputs.update == 'yes'
+        env:
+          HA_WEBHOOK_URL: ${{ secrets.HA_WEBHOOK_URL }}
+          LATEST: ${{ steps.v.outputs.latest }}
+          URL: ${{ steps.pr.outputs.url }}
+          DECISION: ${{ steps.review.outputs.decision }}
+          REASON: ${{ steps.review.outputs.reason }}
+        run: |
+          if [ "$DECISION" = "merge" ]; then
+            tools/notify_ha.sh "Tiiny panel $LATEST merged" "Published as $LATEST-ha1 ($REASON). Update the app in Home Assistant." "$URL"
+          else
+            tools/notify_ha.sh "Tiiny panel $LATEST needs review" "$REASON" "$URL"
+          fi
+
+  remind:
+    # A pull request this workflow opened that is still open after 3 days is announced again.
+    needs: check
+    if: ${{ always() && !inputs.test_notify }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Announce pull requests still waiting
+        env:
+          HA_WEBHOOK_URL: ${{ secrets.HA_WEBHOOK_URL }}
+        run: |
+          cutoff="$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          gh pr list --state open --author "app/github-actions" --json title,url,createdAt,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"panel-\")) | select(.createdAt < \"$cutoff\") | [.title, .url, .createdAt[:10]] | @tsv" |
+          while IFS=$'\t' read -r title url opened; do
+            echo "Still waiting: $title ($url), opened $opened"
+            tools/notify_ha.sh "Still waiting: $title" "Opened $opened and not merged yet. Home Assistant won't offer it until it is." "$url"
+          done
+
+  test-notify:
+    if: ${{ inputs.test_notify }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Send a test notification
+        env:
+          HA_WEBHOOK_URL: ${{ secrets.HA_WEBHOOK_URL }}
+        run: |
+          tools/notify_ha.sh "Tiiny add-on repo test" "GitHub can reach Home Assistant." "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions"

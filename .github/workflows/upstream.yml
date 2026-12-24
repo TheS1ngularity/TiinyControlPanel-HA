@@ -1,116 +1,250 @@
 name: New panel release
 
-# Twice a week (Monday and Thursday 22:17 UTC, which is 22:17 in Irish winter time and 23:17 in summer): is there a newer release of the upstream Tiiny Control Panel than the copy in tiiny_panel/panel/?
-# If so, copy it in, test the Home Assistant edits against it, and open a pull request. Nothing is published
-# until a person merges that pull request. If the edits no longer fit, the pull request is opened as a draft
-# with the test output, so someone can adjust tiiny_panel/ha/patch_for_ha.py.
+# Twice a week (Monday and Thursday 22:17 UTC): is there a newer release of the upstream Tiiny Control Panel than the
+# copy in tiiny_panel/panel/? If so, test the Home Assistant edits against it and open a pull request.
+#
+# Nothing is merged here. A person reads and merges every panel update, because merging publishes it to everyone who
+# installed the add-on.
+#
+# The release is somebody else's code, so each job gets only what it needs:
+#   check    looks up versions and pull requests. Runs none of the release's code.
+#   test     RUNS THE RELEASE'S CODE: read-only access, no token in its steps, no secrets. Its answer is only a hint, since
+#            the code under test could fake it.
+#   publish  may write. Copies the same commit again on a fresh machine, never runs it, opens the pull request (as a draft
+#            when the tests failed).
+#   notify   has the webhook address and nothing else. Says what happened, also when a job failed, and repeats the newest
+#            waiting pull request for two weeks.
 #
 # Needs: Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to create and approve pull requests".
+# Optional: the secret HA_WEBHOOK_URL, the address of a Home Assistant webhook trigger (see tools/notify_ha.sh).
 on:
   schedule:
     - cron: "17 22 * * 1,4"
   workflow_dispatch:
+    inputs:
+      test_notify:
+        description: "Only send a test notification to Home Assistant"
+        type: boolean
+        default: false
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
+
+concurrency: panel-update
 
 env:
   UPSTREAM: 0xStian/tiiny-control-panel
-  GH_TOKEN: ${{ github.token }}
 
 jobs:
   check:
+    if: ${{ !inputs.test_notify }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      update: ${{ steps.v.outputs.update }}
+      sha: ${{ steps.v.outputs.sha }}
+      latest: ${{ steps.v.outputs.latest }}
+      current: ${{ steps.v.outputs.current }}
+      waiting: ${{ steps.waiting.outputs.version }}
+      waiting_since: ${{ steps.waiting.outputs.since }}
+      waiting_url: ${{ steps.waiting.outputs.url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Compare versions
         id: v
         run: |
+          plain='^[0-9]+\.[0-9]+\.[0-9]+$'
           tag="$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)"
-          if ! printf '%s' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then
+          latest="${tag#v}"
+          if ! [[ "$latest" =~ $plain ]]; then
             echo "Upstream's latest release is '$tag', not a plain version. Nothing to do."
             echo "update=no" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          latest="${tag#v}"
-          current="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' tiiny_panel/panel/tiinyui/__init__.py)"
-          newest="$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -1)"
-          branch="panel-$latest"
-          echo "This repository ships panel $current. Upstream's latest release is $latest."
-          if [ "$latest" = "$current" ] || [ "$newest" != "$latest" ]; then
-            echo "update=no" >> "$GITHUB_OUTPUT"
-          elif git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
-            echo "Branch $branch already exists: a pull request for it was opened earlier."
-            echo "update=no" >> "$GITHUB_OUTPUT"
-          else
-            { echo "update=yes"; echo "tag=$tag"; echo "latest=$latest"; echo "current=$current"; echo "branch=$branch"; } >> "$GITHUB_OUTPUT"
+          # Our own file, not the panel's: nothing upstream writes ends up in the outputs below.
+          current="$(sed -n 's/^version: "\(.*\)-ha[0-9]*"$/\1/p' tiiny_panel/config.yaml)"
+          if ! [[ "$current" =~ $plain ]]; then
+            echo "::error::No version like 1.5.0-ha1 in tiiny_panel/config.yaml"; exit 1
           fi
+          echo "This repository ships panel $current. Upstream's latest release is $latest."
+          newest="$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -1)"
+          if [ "$latest" = "$current" ] || [ "$newest" != "$latest" ]; then
+            echo "update=no" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # Open, merged or closed: once there has been a pull request, a person has decided or will.
+          prs="$(gh pr list --state all --head "panel-$latest" --json isCrossRepository --jq 'map(select(.isCrossRepository | not)) | length')"
+          if [ "$prs" != 0 ]; then
+            echo "There already is a pull request for $latest."
+            echo "update=no" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          branches="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/panel-$latest" --jq "map(select(.ref == \"refs/heads/panel-$latest\")) | length")"
+          if [ "$branches" != 0 ]; then
+            echo "::error::Branch panel-$latest exists without a pull request. Open one from it, or delete the branch."; exit 1
+          fi
+          sha="$(gh api "repos/$UPSTREAM/commits/tags/$tag" --jq .sha)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          { echo "update=yes"; echo "sha=$sha"; echo "latest=$latest"; echo "current=$current"; } >> "$GITHUB_OUTPUT"
 
-      - name: Copy the new release in
-        if: steps.v.outputs.update == 'yes'
-        env:
-          TAG: ${{ steps.v.outputs.tag }}
-          LATEST: ${{ steps.v.outputs.latest }}
+      - name: Look for an update that is still waiting
+        # Only the newest one, on the runs in the two weeks after it was opened.
+        if: steps.v.outputs.update == 'no'
+        id: waiting
         run: |
-          git clone --quiet --depth 1 --branch "$TAG" "https://github.com/$UPSTREAM" "$RUNNER_TEMP/upstream"
-          python3 tools/update_panel.py --source "$RUNNER_TEMP/upstream" --version "$LATEST"
+          gh pr list --state open --author "app/github-actions" --json url,createdAt,headRefName,isCrossRepository --jq '
+            map(select((.isCrossRepository | not) and (.headRefName | test("^panel-[0-9.]+$")))) | sort_by(.createdAt) | last
+            | select(. != null) | ((now - (.createdAt | fromdateiso8601)) / 86400) as $days | select($days >= 2 and $days < 14)
+            | "version=\(.headRefName[6:])", "since=\(.createdAt[:10])", "url=\(.url)"' > "$RUNNER_TEMP/waiting"
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/waiting"
 
-      - uses: actions/setup-python@v5
-        if: steps.v.outputs.update == 'yes'
+  test:
+    needs: check
+    if: needs.check.outputs.update == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.test.outcome }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-
+      - name: Copy the new release in
+        env:
+          SHA: ${{ needs.check.outputs.sha }}
+          LATEST: ${{ needs.check.outputs.latest }}
+        run: |
+          git init -q "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" fetch -q --depth 1 "https://github.com/$UPSTREAM" "$SHA"
+          git -C "$RUNNER_TEMP/upstream" checkout -q --detach "$SHA"
+          python3 tools/update_panel.py --source "$RUNNER_TEMP/upstream" --version "$LATEST"
       - name: Test the Home Assistant edits against it
-        if: steps.v.outputs.update == 'yes'
         id: test
         continue-on-error: true
         run: |
           pip install "playwright>=1.45"
           playwright install --with-deps chromium
-          set -o pipefail
-          python tests/smoke.py --browser 2>&1 | tee "$RUNNER_TEMP/test.log"
-          docker build -t tiiny-panel-ha tiiny_panel 2>&1 | tail -20 | tee -a "$RUNNER_TEMP/test.log"
+          python tests/smoke.py --browser
+          docker build -t tiiny-panel-ha tiiny_panel
 
-      - name: Open a pull request
-        if: steps.v.outputs.update == 'yes'
+  publish:
+    needs: [check, test]
+    # Also when the test job broke or ran out of time: the pull request is then a draft.
+    if: ${{ !cancelled() && needs.check.outputs.update == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      url: ${{ steps.pr.outputs.url }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Copy the new release in
         env:
-          LATEST: ${{ steps.v.outputs.latest }}
-          CURRENT: ${{ steps.v.outputs.current }}
-          BRANCH: ${{ steps.v.outputs.branch }}
-          RESULT: ${{ steps.test.outcome }}
+          SHA: ${{ needs.check.outputs.sha }}
+          LATEST: ${{ needs.check.outputs.latest }}
         run: |
+          git init -q "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" fetch -q --depth 1 "https://github.com/$UPSTREAM" "$SHA"
+          git -C "$RUNNER_TEMP/upstream" checkout -q --detach "$SHA"
+          python3 tools/update_panel.py --source "$RUNNER_TEMP/upstream" --version "$LATEST"
+      - name: Open a pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.check.outputs.sha }}
+          LATEST: ${{ needs.check.outputs.latest }}
+          CURRENT: ${{ needs.check.outputs.current }}
+          TESTS: ${{ needs.test.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          branch="panel-$LATEST"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
-          git add -A
+          git config credential.helper '!gh auth git-credential'
+          git checkout -q -b "$branch"
+          git add -A -- tiiny_panel/panel tiiny_panel/config.yaml tiiny_panel/CHANGELOG.md
           git commit -q -m "Tiiny Control Panel $LATEST"
-          git push -q origin "$BRANCH"
+          # Only text written here goes into the description, nothing from the release or the test output.
           {
             echo "Upstream released Tiiny Control Panel **$LATEST** (this repository ships $CURRENT)."
-            echo "Release notes: https://github.com/$UPSTREAM/releases/tag/v$LATEST"
             echo
-            if [ "$RESULT" = "success" ]; then
-              echo "**Automated checks passed**: the Home Assistant edits still apply, every page loads behind a stand-in for Home Assistant, and the image builds."
+            echo "- [Release notes](https://github.com/$UPSTREAM/releases/tag/v$LATEST)"
+            echo "- [Upstream's changes](https://github.com/$UPSTREAM/compare/v$CURRENT...v$LATEST); this copy is commit \`$SHA\`"
+            echo "- [Test output]($RUN_URL)"
+            echo
+            if [ "$TESTS" = "success" ]; then
+              echo "**The automatic tests passed.** They show that the Home Assistant edits still fit, that every page loads and that the image builds. They do not show that the release is safe."
             else
-              echo "**Automated checks FAILED.** The Home Assistant edits probably no longer fit this release. Adjust \`tiiny_panel/ha/patch_for_ha.py\` on this branch before merging."
+              echo "**The automatic tests failed or did not finish.** The Home Assistant edits probably no longer fit this release: adjust \`tiiny_panel/ha/patch_for_ha.py\` on this branch before merging."
             fi
             echo
-            echo "Before merging:"
-            echo "- [ ] Read the diff of \`tiiny_ui.py\` around sign-in and of \`tiinyui/gateway.py\`: a passing check shows the edits still match the text, not that the result is still safe."
+            echo "Nobody has read this update yet. Before merging:"
+            echo "- [ ] Read the whole diff, not only the files named here. Any Python file runs in the add-on, and any script in \`static/\` runs in the browser with the visitor's Home Assistant login."
+            echo "- [ ] Look twice at new, deleted and binary files, and at sign-in (\`tiiny_ui.py\`), \`gateway.py\`, \`device.py\` and everything that runs commands or opens files."
             echo "- [ ] If \`panel/Dockerfile.upstream\` changed, make the same change in \`tiiny_panel/Dockerfile\`."
+            echo "- [ ] If \`LICENSE\` or \`THIRD_PARTY_NOTICES.md\` changed, check that this repository may still ship the panel."
             echo "- [ ] Install this branch on a real Home Assistant if the release touches sign-in, the gateway or the device login."
             echo
             echo "Merging publishes add-on version \`$LATEST-ha1\` to everyone who installed this repository."
-            echo
-            echo "<details><summary>Test output</summary>"
-            echo
-            echo '```'
-            tail -60 "$RUNNER_TEMP/test.log" 2>/dev/null || echo "(no output)"
-            echo '```'
-            echo "</details>"
           } > "$RUNNER_TEMP/body.md"
-          draft=""
-          [ "$RESULT" = "success" ] || draft="--draft"
-          gh pr create $draft --base main --head "$BRANCH" --title "Tiiny Control Panel $LATEST" --body-file "$RUNNER_TEMP/body.md"
+          draft=()
+          [ "$TESTS" = "success" ] || draft=(--draft)
+          git push -q origin "$branch"
+          if ! url="$(gh pr create "${draft[@]}" --base main --head "$branch" --title "Tiiny Control Panel $LATEST" --body-file "$RUNNER_TEMP/body.md")"; then
+            git push -q origin --delete "$branch"   # so that the next run tries again
+            echo "::error::Could not open the pull request for $LATEST."; exit 1
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+  notify:
+    needs: [check, test, publish]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Tell Home Assistant
+        env:
+          HA_WEBHOOK_URL: ${{ secrets.HA_WEBHOOK_URL }}
+          TEST_NOTIFY: ${{ inputs.test_notify }}
+          CHECK: ${{ needs.check.result }}
+          UPDATE: ${{ needs.check.outputs.update }}
+          LATEST: ${{ needs.check.outputs.latest }}
+          TESTS: ${{ needs.test.outputs.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          URL: ${{ needs.publish.outputs.url }}
+          WAITING: ${{ needs.check.outputs.waiting }}
+          WAITING_SINCE: ${{ needs.check.outputs.waiting_since }}
+          WAITING_URL: ${{ needs.check.outputs.waiting_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$TEST_NOTIFY" = "true" ]; then
+            tools/notify_ha.sh "Tiiny add-on repo test" "GitHub can reach Home Assistant." "$RUN_URL"
+          elif [ "$PUBLISH" = "success" ] && [ "$TESTS" = "success" ]; then
+            tools/notify_ha.sh "Tiiny panel $LATEST is waiting for you" "The automatic tests passed. Read the changes and merge them yourself to publish the update." "$URL"
+          elif [ "$PUBLISH" = "success" ]; then
+            tools/notify_ha.sh "Tiiny panel $LATEST needs work" "The automatic tests failed or did not finish. The draft pull request is open." "$URL"
+          elif [ "$CHECK" != "success" ] || [ "$UPDATE" = "yes" ]; then
+            tools/notify_ha.sh "Tiiny panel update check failed" "No pull request was opened. The run says why." "$RUN_URL"
+          elif [ -n "$WAITING_URL" ]; then
+            tools/notify_ha.sh "Tiiny panel $WAITING is still waiting" "Its pull request has been open since $WAITING_SINCE. Home Assistant won't offer the update until you merge it." "$WAITING_URL"
+          else
+            echo "Nothing to tell."
+          fi

@@ -4,11 +4,15 @@
   python3 tools/update_panel.py --source /path/to/tiiny-control-panel --version 1.5.0
 
 It copies only what the add-on ships, sets the add-on version to <panel version>-ha1 and adds a changelog line.
+The release is somebody else's: a link in it could pull in a file of this computer, so anything but plain files and
+folders stops the copy before it changes something here. So do .git* files, which could hide changes from the diff.
 It does not check that the Home Assistant edits still apply: run tests/smoke.py afterwards.
 """
 import argparse
+import os
 import re
 import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -16,6 +20,18 @@ ROOT = Path(__file__).resolve().parent.parent
 ADDON = ROOT / "tiiny_panel"
 FILES = ("tiiny_ui.py", "LICENSE", "THIRD_PARTY_NOTICES.md")
 DIRS = ("tiinyui", "static")
+
+
+def check_plain(path: Path):
+    """Stop unless this is a plain file, or a folder with only plain files and folders in it. Never follows a link."""
+    mode = os.lstat(path).st_mode
+    if path.name.lower().startswith(".git"):
+        sys.exit(f"Refused, a .git* file in the release: {str(path)!r}")
+    if stat.S_ISDIR(mode):
+        for name in sorted(os.listdir(path)):
+            check_plain(path / name)
+    elif not stat.S_ISREG(mode):
+        sys.exit(f"Refused, not a plain file (a link or a special file): {str(path)!r}")
 
 
 def main():
@@ -26,6 +42,9 @@ def main():
     src, version = Path(args.source), args.version.lstrip("v")
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         sys.exit(f"Not a version like 1.5.0: {args.version}")
+    for name in (*FILES, *DIRS, "docker", "Dockerfile"):
+        if os.path.lexists(src / name):
+            check_plain(src / name)
     init = (src / "tiinyui" / "__init__.py").read_text(encoding="utf-8")
     found = re.search(r'^VERSION = "([^"]+)"', init, re.M)
     if not found or found.group(1) != version:

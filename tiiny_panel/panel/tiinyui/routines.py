@@ -309,11 +309,7 @@ class Routines:
                 self.store.update("routines", r["id"], apply)
 
     def _device_up(self) -> bool:
-        try:
-            status, _, _ = device.call(self.devconn.resolve(), "core", "GET", "/api/v1/sys/status", timeout=8)
-        except DeviceError:
-            return False
-        return 200 <= status < 300
+        return device.core_up(self.devconn.resolve())
 
     def _busy(self) -> bool:
         """Is a routine running now (one that isn't just waiting for your approval)?"""

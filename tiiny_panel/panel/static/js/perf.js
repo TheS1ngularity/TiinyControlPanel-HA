@@ -202,11 +202,13 @@ function npuPlanner({pending} = {}) {
   const parts = ids.map(id => ({id, share: npuShare(id)}));
   const used = parts.reduce((a, p) => a + p.share, 0);
   const wrap = h('div', {class: 'viz planner'});
-  const bar = h('div', {class: 'planner-bar', role: 'img', 'aria-label': `About ${Math.round(used)}% of the NPU in use`});
+  /* a group, not one picture: each model's part can be reached with the keyboard and says its own name and share */
+  const bar = h('div', {class: 'planner-bar', role: 'group', 'aria-label': `NPU memory: about ${Math.round(used)}% in use`});
   const tip = h('div', {class: 'viz-tip', hidden: true});
   for (const p of parts) {
     if (!p.share) continue;
-    const seg = h('div', {class: `planner-seg s${slots[p.id] + 1}`, tabindex: '0', style: {width: `${Math.min(100, p.share)}%`}});
+    const seg = h('div', {class: `planner-seg s${slots[p.id] + 1}`, tabindex: '0', role: 'img', 'aria-label': `${shortName(p.id)}: ${p.share}%`,
+      dataset: {key: `npu:${p.id}`}, style: {width: `${Math.min(100, p.share)}%`}});
     const show = () => {
       clear(tip).append(h('div', {class: 'viz-tip-row cur'}, h('strong', {}, `${p.share}%`), h('span', {}, shortName(p.id))));
       tip.hidden = false;
@@ -220,7 +222,8 @@ function npuPlanner({pending} = {}) {
   }
   if (pending && !S.running.has(pending)) {
     const share = npuShare(pending);
-    if (share) bar.append(h('div', {class: `planner-seg pending ${used + share > 100 ? 'over' : ''}`, style: {width: `${Math.max(0, Math.min(share, 100 - used))}%`}, title: `${shortName(pending)} would need about ${share}%`}));
+    if (share) bar.append(h('div', {class: `planner-seg pending ${used + share > 100 ? 'over' : ''}`, role: 'img', 'aria-label': `${shortName(pending)} would need about ${share}%`,
+      style: {width: `${Math.max(0, Math.min(share, 100 - used))}%`}, title: `${shortName(pending)} would need about ${share}%`}));
   }
   const legend = h('div', {class: 'planner-legend'}, parts.map(p => h('span', {class: 'lg'}, h('i', {class: `sw s${slots[p.id] + 1}`}), h('span', {}, shortName(p.id)), h('strong', {}, p.share ? `${p.share}%` : '?'))),
     h('span', {class: 'lg free'}, h('i', {class: 'sw'}), h('span', {}, 'Free'), h('strong', {}, `${Math.max(0, Math.round(100 - used))}%`)));
@@ -229,7 +232,7 @@ function npuPlanner({pending} = {}) {
   return wrap;
 }
 
-/* Tokens per second for each chat model, measured on your own chats. */
+/* Tokens per second for each chat model, measured on your own chats and on the replies passed on for apps (Integrations). */
 function speedCard(ctx) {
   const body = h('div', {}, loadingBlock());
   async function load() {
@@ -250,7 +253,7 @@ function speedCard(ctx) {
   }
   load();
   ctx.every(30000, load);
-  return card({title: 'Speed', ic: 'bolt', sub: 'Measured on your chats: words generated per second, and the wait for the first one'}, body);
+  return card({title: 'Speed', ic: 'bolt', sub: 'Measured on your chats and your apps on Integrations: words generated per second, and the wait for the first one'}, body);
 }
 
 /* Token usage: what the Tiiny itself counted, whoever asked (tiinyui/tokens.py). Tokens read (prompts) and written

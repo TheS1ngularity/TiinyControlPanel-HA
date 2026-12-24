@@ -30,7 +30,16 @@ function h(tag, props, ...kids) {
       else el.setAttribute(k, v === true ? '' : String(v));
     }
   }
-  return append(el, kids);
+  append(el, kids);
+  /* A button with only an icon gets its tooltip as its name: touch screens show no tooltip, and not every screen
+     reader reads one. */
+  if (tag === 'button' && props && props.title && !el.hasAttribute('aria-label') && !el.textContent.trim()) {
+    el.setAttribute('aria-label', props.title);
+    // (and the name follows the tooltip when code changes it later: b.title = …)
+    Object.defineProperty(el, 'title', {configurable: true, get() { return this.getAttribute('title') || ''; },
+      set(v) { this.setAttribute('title', v); this.setAttribute('aria-label', v); }});
+  }
+  return el;
 }
 function append(el, kids) {
   for (const kid of kids) {
@@ -41,6 +50,52 @@ function append(el, kids) {
   return el;
 }
 const clear = el => { el.replaceChildren(); return el; };
+/* What a control is called: for finding the same one again after a redraw. */
+const focusName = n => (n.getAttribute('aria-label') || n.getAttribute('title') || n.textContent || '').trim().slice(0, 120);
+/* Runs `draw`, which replaces what is inside `el`, without dropping the keyboard focus. If the focus was in there, it
+   goes back to the same control: the one of the same name in the same keyed row (data-key: a model's card, a filter
+   chip, a part of the NPU bar). When that row is gone the focus stays where the browser put it. It is never moved
+   to another row, so Enter can't reach another model's button. */
+function keepFocus(el, draw) {
+  const a = document.activeElement;
+  let mark = null;
+  if (a && a !== document.body && a !== el && el.contains(a)) {
+    const row = a.closest('[data-key]');
+    const keyed = !!row && !!row.dataset.key && el.contains(row) && row !== el;
+    const all = [...(keyed ? row : el).querySelectorAll(a.tagName)], same = all.filter(n => focusName(n) === focusName(a));
+    mark = {key: keyed ? row.dataset.key : null, self: keyed && row === a, tag: a.tagName, name: focusName(a),
+      nth: same.indexOf(a), count: same.length, pos: all.indexOf(a)};
+  }
+  const out = draw();
+  if (mark && (!document.activeElement || document.activeElement === document.body)) {
+    const scope = mark.key === null ? el : [...el.querySelectorAll('[data-key]')].find(n => n.dataset.key === mark.key);
+    let to = null;
+    if (scope && mark.self) to = scope;
+    else if (scope) {
+      const all = [...scope.querySelectorAll(mark.tag)], same = all.filter(n => focusName(n) === mark.name);
+      // inside its own row: the same name, or the same place. Outside any row: only a control whose name is the only one of its kind
+      to = mark.key !== null ? (same[mark.nth] || same[0] || all[mark.pos]) : (mark.count === 1 && same.length === 1 ? same[0] : null);
+    }
+    if (to && !to.disabled) to.focus({preventScroll: true});
+  }
+  return out;
+}
+/* Draws into `el` only when what `draw` makes differs from what is there (a card that redraws every few seconds
+   mostly shows the same thing again), and keeps the keyboard focus when it does. `draw` gets an empty stand-in for
+   `el` to fill. `ignore`: a selector for parts that change by themselves (running clocks) and don't count. */
+function redraw(el, draw, ignore) {
+  const next = el.cloneNode(false);
+  draw(next);
+  const shown = n => {
+    if (!ignore) return n.innerHTML;
+    const c = n.cloneNode(true);
+    for (const x of c.querySelectorAll(ignore)) x.remove();
+    return c.innerHTML;
+  };
+  if (el.childNodes.length && shown(next) === shown(el)) return false;
+  keepFocus(el, () => el.replaceChildren(...next.childNodes));
+  return true;
+}
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
@@ -442,17 +497,27 @@ function kvList(entries) {
   }
   return dl;
 }
-function progressBar(pct, {indeterminate = false, cls = ''} = {}) {
-  const bar = h('div', {class: `bar ${cls} ${indeterminate ? 'indeterminate' : ''}`.trim()}, h('i'));
-  if (!indeterminate) bar.firstChild.style.width = `${clamp(Number(pct) || 0, 0, 100)}%`;
+/* A bar a screen reader can read too. `label` names it ("Loading Qwen3-8B"); `meter` is for a level that isn't a
+   job's progress (CPU, a score); `text` says the value in words where a bare percentage would mislead. */
+function progressBar(pct, {indeterminate = false, cls = '', label = '', meter = false, text = ''} = {}) {
+  const bar = h('div', {class: `bar ${cls} ${indeterminate ? 'indeterminate' : ''}`.trim(), role: meter ? 'meter' : 'progressbar',
+    'aria-label': label || (meter ? 'Level' : 'Progress'), 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuetext': text || undefined}, h('i'));
+  if (!indeterminate) setProgress(bar, pct);
   return bar;
+}
+/* Moves a bar made by progressBar to `pct`. */
+function setProgress(bar, pct) {
+  const v = clamp(Number(pct) || 0, 0, 100);
+  bar.classList.remove('indeterminate');
+  bar.firstChild.style.width = `${v}%`;
+  bar.setAttribute('aria-valuenow', String(Math.round(v)));
 }
 function gauge({label, pct, value, sub}) {
   const level = pct >= 90 ? 'err' : pct >= 75 ? 'warn' : '';
   return h('div', {class: 'gauge'},
     h('div', {class: 'gauge-top'}, h('span', {class: 'gauge-label'}, label), h('span', {class: 'gauge-value'}, value ?? (pct == null ? '—' : `${Math.round(pct)}%`))),
     sub && h('div', {class: 'gauge-sub'}, sub),
-    progressBar(pct ?? 0, {cls: level}));
+    progressBar(pct ?? 0, {cls: level, meter: true, label, text: [value ?? (pct == null ? 'unknown' : `${Math.round(pct)}%`), typeof sub === 'string' ? sub : ''].filter(Boolean).join(', ')}));
 }
 function segmented(options, current, onChange) {
   const wrap = h('div', {class: 'seg', role: 'tablist'});
@@ -937,7 +1002,8 @@ function computeState(o) {
   // After any restart or power cut the Tiiny keeps its data (and the services that use it) locked until someone logs in.
   if (o.account?.json?.data_state === 'locked') return 'locked';
   if ([o.sys?.status, o.running?.status, o.npu?.status].includes(401) || !o.conn.key_set) return 'login';
-  if (GATEWAY_DOWN.has(o.sys?.status) && GATEWAY_DOWN.has(o.running?.status)) return 'starting';
+  const core = o.sys?.gone ? o.npu?.status : o.sys?.status;   // TiinyOS 0.1.56 and later have no system status: the NPU report stands in
+  if (GATEWAY_DOWN.has(core) && GATEWAY_DOWN.has(o.running?.status)) return 'starting';
   return 'online';
 }
 
@@ -1088,7 +1154,7 @@ async function makeRoomFor(id, {force = false, reason = '', protect = new Set()}
       const after = used - loaded.filter(m => checks.get(m.id).checked).reduce((a, m) => a + m.share, 0) + need;
       total.textContent = `${Math.round(after)}% of the NPU after loading`;
       bar.className = `bar ${after > 100 ? 'err' : after > 85 ? 'warn' : 'ok'}`;
-      bar.firstChild.style.width = `${clamp(after, 0, 100)}%`;
+      setProgress(bar, after);
     };
     const rows = loaded.map(m => {
       const c = h('input', {type: 'checkbox', checked: suggest.has(m.id), onchange: update});
@@ -1368,7 +1434,7 @@ async function importModel() {
     if (obj && typeof obj === 'object') {
       const pct = num(pick(obj, 'progress', 'percent', 'percentage'));
       const msg = pick(obj, 'message', 'msg', 'stage', 'status', 'step');
-      if (pct !== null) { bar.classList.remove('indeterminate'); bar.firstChild.style.width = `${clamp(pct, 0, 100)}%`; }
+      if (pct !== null) setProgress(bar, pct);
       if (msg) status.textContent = `${msg}${pct !== null ? ` · ${Math.round(pct)}%` : ''}`;
       line(msg ? `${msg}${pct !== null ? ` (${pct}%)` : ''}` : raw);
     } else line(raw);
@@ -1377,24 +1443,35 @@ async function importModel() {
     const res = await devStream('/api/v1/models/import', {method: 'POST', json: {hf_url: v.url, model_desc: v.desc || ''}, label: 'Import model', signal: controller.signal},
       (ev, d) => { if (ev === 'line') handle(d.text); else if (ev === 'event') handle(d.data); else if (ev === 'start') status.textContent = 'Importing…'; });
     bar.classList.remove('indeterminate');
-    if (res.ok) { bar.firstChild.style.width = '100%'; status.textContent = 'Import finished.'; toast('Model imported', 'ok'); refreshModels(); }
+    if (res.ok) { setProgress(bar, 100); status.textContent = 'Import finished.'; toast('Model imported', 'ok'); refreshModels(); }
     else { status.textContent = 'Import failed.'; line(`Error: ${res.error}`); bar.classList.add('err'); }
   } catch (e) {
     if (e.name !== 'AbortError') { line(`Error: ${e.message}`); status.textContent = 'Import failed.'; }
   }
 }
 
+/* Restart and shut down go through the Tiiny's update service, which TiinyOS has had since 0.1.38 and which is where
+   0.1.56 and later do it. A device without it is asked the way older versions were. */
+async function devicePower(what, label) {
+  const r = await dev(`/api/v2/device/${what}`, {service: 'upgrade', method: 'POST', json: {}, label, silent: true});
+  if (r.ok || ![404, 405, 501, 502].includes(r.status)) {
+    if (!r.ok) toast(`${label} failed`, 'err', {detail: r.error});
+    return r;
+  }
+  return dev(`/api/v1/sys/${what}/`, {service: 'p8800', method: 'POST', label});
+}
+
 async function restartDevice() {
   const ok = await confirmDialog({title: 'Restart your Tiiny?', confirmLabel: 'Restart', message: 'Running tasks stop and loaded models are unloaded. The device is back in about a minute.'});
   if (!ok) return;
-  const r = await dev('/api/v1/sys/reboot/', {service: 'p8800', method: 'POST', label: 'Restart device'});
+  const r = await devicePower('reboot', 'Restart device');
   if (r.ok) toast('Restarting…', 'ok', {detail: 'This page reconnects automatically once the device is back.'});
 }
 async function shutdownDevice() {
   const ok = await confirmDialog({title: 'Shut down your Tiiny?', danger: true, confirmLabel: 'Shut down',
     message: h('div', {class: 'stack-sm'}, h('p', {}, 'Running tasks stop and the device powers off.'), h('p', {}, h('strong', {}, 'Keep the power connected until the indicator light turns off.')))});
   if (!ok) return;
-  const r = await dev('/api/v1/sys/shutdown/', {service: 'p8800', method: 'POST', label: 'Shut down device'});
+  const r = await devicePower('shutdown', 'Shut down device');
   if (r.ok) toast('Shutting down…', 'ok', {detail: 'Wait for the indicator light to turn off before unplugging.'});
 }
 
@@ -1645,17 +1722,18 @@ function viewDashboard(root, ctx) {
     typeof historyCard === 'function' ? historyCard(ctx) : null,
     typeof tokenCard === 'function' ? tokenCard(ctx) : null,
     typeof speedCard === 'function' ? speedCard(ctx) : null);
-  const renderPlanner = () => { if (typeof npuPlanner === 'function' && S.modelsAt) clear(plannerBox).append(npuPlanner()); };
+  const renderPlanner = () => { if (typeof npuPlanner === 'function' && S.modelsAt) redraw(plannerBox, el => el.append(npuPlanner())); };
   ctx.on('running', renderPlanner);
   ctx.on('models', renderPlanner);
 
   // Every overview refresh redraws it, whoever asked for it: a login or a setting shows at once, not on the next tick.
+  // A card is only replaced when it would show something else, and the keyboard focus stays on its control (redraw).
   function render() {
     if (!ctx.alive()) return;
     const o = S.overview;
-    renderBanner(banner, o);
-    renderDevice(devBody, o);
-    renderResources(resBody, o);
+    redraw(banner, el => renderBanner(el, o));
+    redraw(devBody, el => renderDevice(el, o));
+    redraw(resBody, el => renderResources(el, o));
     now.render(o);
     renderLoadedModels(loadedBody);
     renderPlanner();
@@ -1743,8 +1821,10 @@ function renderDevice(el, o) {
 
 function renderResources(el, o) {
   clear(el);
-  const sys = o?.sys?.json;
-  if (!sys) { el.append(stateNote() || h('p', {class: 'muted'}, o?.sys?.error || 'No data.')); return; }
+  /* TiinyOS before 0.1.56 answers /api/v1/sys/status (cores, RAM and disk in bytes). Newer ones have no such answer:
+     CPU and RAM then come from the NPU report alone, and the server asks the storage report for the disk (o.disk). */
+  const sys = o?.sys?.json || {};
+  if (!o?.sys?.json && !o?.npu?.json) { el.append(stateNote() || h('p', {class: 'muted'}, o?.sys?.error || o?.npu?.error || 'No data.')); return; }
   /* The NPU is the card the models run on, from /api/v1/npu/status. It only reports while a model is loaded; with
      nothing loaded it's idle. sys/status's "NPU-0" is the TiinyOS widget's feed and not that card (its numbers don't
      match the card's, and its total memory changes from reading to reading), so it isn't shown. */
@@ -1769,7 +1849,8 @@ function renderResources(el, o) {
   const ramPct = num(o.npu?.json?.memory?.usage_percent) ?? (sys.memory?.total_bytes ? sys.memory.used_bytes / sys.memory.total_bytes * 100 : null);
   if (cpu !== null) g.push(gauge({label: 'CPU', pct: cpu, sub: perCore.length ? `${perCore.length} cores` : ''}));
   if (ramPct !== null) g.push(gauge({label: 'RAM', pct: ramPct, sub: sys.memory?.total_bytes ? `${fmtBytes(ramPct / 100 * sys.memory.total_bytes)} / ${fmtBytes(sys.memory.total_bytes)}` : ''}));
-  if (sys.disk?.total_bytes) g.push(gauge({label: 'Disk', pct: sys.disk.used_bytes / sys.disk.total_bytes * 100, sub: `${fmtBytes(sys.disk.used_bytes)} / ${fmtBytes(sys.disk.total_bytes)}`}));
+  const disk = sys.disk?.total_bytes ? sys.disk : o.disk;
+  if (disk?.total_bytes) g.push(gauge({label: 'Disk', pct: disk.used_bytes / disk.total_bytes * 100, sub: `${fmtBytes(disk.used_bytes)} / ${fmtBytes(disk.total_bytes)}`}));
   if (sys.gpu && !/synthetic/i.test(sys.gpu.name || '')) g.push(gauge({label: 'GPU', pct: num(sys.gpu.utilization_percent) ?? 0, sub: sys.gpu.name}));
   el.append(h('div', {class: 'gauges'}, g));
 }
@@ -1877,8 +1958,8 @@ function nowCard(ctx) {
   ctx.every(1000, () => {  // the clocks tick between updates
     for (const s of body.querySelectorAll('.now-time')) s.textContent = fmtElapsed((Date.now() - Number(s.dataset.since)) / 1000);
   });
-  function render(o) {
-    clear(body);
+  const render = o => redraw(body, into => draw(into, o), '.now-time');   // (the clocks tick by themselves)
+  function draw(body, o) {
     const note = S.state !== 'online' ? stateNote() : null;
     if (note || !o?.now || !o?.npu?.ok) {
       el.classList.remove('busy');
@@ -1901,8 +1982,8 @@ function nowCard(ctx) {
   return {el, render};
 }
 
-function renderLoadedModels(el) {
-  clear(el);
+function renderLoadedModels(el) { redraw(el, drawLoadedModels); }
+function drawLoadedModels(el) {
   const ids = [...S.running];
   const loading = [...S.loading.keys()].filter(id => !S.running.has(id));
   if (!ids.length && !loading.length) {
@@ -1922,7 +2003,7 @@ function modelCard(m, {compact = false, store = false, onChange} = {}) {
   const dl = Downloads.list.find(x => x.id === id);
   const status = String(m.status || '').toLowerCase();
   const think = m.thinking || {};
-  const el = h('div', {class: `model-card ${running ? 'running' : ''}`});
+  const el = h('div', {class: `model-card ${running ? 'running' : ''}`, dataset: {key: `model:${id}`}});
   const actions = h('div', {class: 'model-actions'});
   append(el, [
     h('div', {class: 'model-head'}, modelIcon(m),
@@ -1940,8 +2021,8 @@ function modelCard(m, {compact = false, store = false, onChange} = {}) {
         icon('download'), ' ', h('b', {}, fmtCount(m.downloads))) : null,
       store && m.likes ? h('span', {title: `${m.likes} likes`}, icon('heart'), ' ', h('b', {}, String(m.likes))) : null),
     loading ? h('div', {class: 'stack-sm'}, h('div', {class: 'model-progress'}, loading.pct !== null ? `Loading… ${Math.round(loading.pct)}%` : `Loading into NPU memory${loading.expected ? ` (about ${fmtSecs(loading.expected)})` : '…'}`),
-      progressBar(loading.pct ?? 0, {indeterminate: loading.pct === null})) : null,
-    dl ? h('div', {class: 'stack-sm'}, h('div', {class: 'model-progress'}, `Downloading… ${Math.round(num(dl.progress) || 0)}%`), progressBar(num(dl.progress) || 0)) : null,
+      progressBar(loading.pct ?? 0, {indeterminate: loading.pct === null, label: `Loading ${m.display_name || m.name || id}`})) : null,
+    dl ? h('div', {class: 'stack-sm'}, h('div', {class: 'model-progress'}, `Downloading… ${Math.round(num(dl.progress) || 0)}%`), progressBar(num(dl.progress) || 0, {label: `Downloading ${m.display_name || m.name || id}`})) : null,
     !store && running ? borrowedNote(id) : null,
     actions]);
   const refresh = () => { if (onChange) onChange(); };
@@ -1988,7 +2069,7 @@ function viewModels(root, ctx) {
   const body = h('div', {}, loadingBlock('Loading models…'));
   const plannerBox = h('div');
   const memRow = h('div', {class: 'grid cols-2'}, card({title: 'NPU memory', ic: 'cpu'}, plannerBox), typeof idleCard === 'function' ? idleCard(ctx) : h('div'));
-  const renderPlanner = () => { if (typeof npuPlanner === 'function' && S.modelsAt) clear(plannerBox).append(npuPlanner()); };
+  const renderPlanner = () => { if (typeof npuPlanner === 'function' && S.modelsAt) redraw(plannerBox, el => el.append(npuPlanner())); };
   ctx.on('running', renderPlanner);
   ctx.on('models', renderPlanner);
   root.append(
@@ -1998,7 +2079,10 @@ function viewModels(root, ctx) {
     memRow, dlBox, chips, body);
 
   function list() { return tab === 'store' ? (S.store || []) : S.models; }
-  function render() {
+  /* The list is drawn anew while a model loads or downloads and when a filter is chosen: the keyboard focus stays on
+     its chip or on its model's button. */
+  function render() { keepFocus(root, draw); }
+  function draw() {
     sortSel.hidden = tab !== 'store';
     memRow.hidden = tab !== 'library';
     renderPlanner();
@@ -2013,8 +2097,8 @@ function viewModels(root, ctx) {
     const counts = new Map();
     for (const m of all) counts.set(m.type || 'Other', (counts.get(m.type || 'Other') || 0) + 1);
     append(clear(chips), [
-      h('button', {class: `chip ${type === 'all' ? 'active' : ''}`, type: 'button', onclick: () => { type = 'all'; render(); }}, 'All', h('span', {class: 'n'}, String(all.length))),
-      [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([t, n]) => h('button', {class: `chip ${type === t ? 'active' : ''}`, type: 'button', onclick: () => { type = t; render(); }}, t, h('span', {class: 'n'}, String(n))))]);
+      h('button', {class: `chip ${type === 'all' ? 'active' : ''}`, type: 'button', dataset: {key: 'chip:all'}, 'aria-pressed': String(type === 'all'), onclick: () => { type = 'all'; render(); }}, 'All', h('span', {class: 'n'}, String(all.length))),
+      [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([t, n]) => h('button', {class: `chip ${type === t ? 'active' : ''}`, type: 'button', dataset: {key: `chip:${t}`}, 'aria-pressed': String(type === t), onclick: () => { type = t; render(); }}, t, h('span', {class: 'n'}, String(n))))]);
     let rows = all.filter(m => (type === 'all' || (m.type || 'Other') === type) &&
       (!query || [m.name, m.display_name, m.fullname, m.id, m.type, m.desc, (m.tags || []).join(' ')].join(' ').toLowerCase().includes(query)));
     if (tab === 'store') {
@@ -3957,7 +4041,7 @@ function panelDataCard(ctx) {
     clear(out).append(h('div', {class: 'stack-sm', 'aria-live': 'polite'}, msg, bar));
     const fin = await followJob(j.id, x => {
       msg.textContent = x.message || msg.textContent;
-      if (x.progress != null) { bar.classList.remove('indeterminate'); bar.firstChild.style.width = `${Math.round(x.progress * 100)}%`; }
+      if (x.progress != null) setProgress(bar, x.progress * 100);
     });
     busy = false;
     if (!ctx.alive()) return;
@@ -3996,7 +4080,7 @@ function panelDataCard(ctx) {
     clear(out).append(h('div', {class: 'stack-sm'}, msg, bar));
     let up, info;
     try {
-      up = await uploadFile(f, p => { bar.firstChild.style.width = `${Math.round(p * 100)}%`; });
+      up = await uploadFile(f, p => setProgress(bar, p * 100));
       msg.textContent = 'Reading the backup…';
       info = await api('/api/backup/inspect', {method: 'POST', body: {file: up.id}});
     } catch (e) { clear(out).append(errorBlock(e.message, {title: 'Couldn’t use that file'})); return; }
@@ -4313,6 +4397,7 @@ function applyTheme(t) {
   const b = $('#theme-btn');
   clear(b).append(icon(t === 'light' ? 'sun' : t === 'dark' ? 'moon' : 'monitor'));
   b.title = `Theme: ${t === 'light' ? 'light' : t === 'dark' ? 'dark' : 'follow system'} (click to change)`;
+  b.setAttribute('aria-label', b.title);   // (an icon alone: its name for screen readers and touch screens)
 }
 function setupTheme() {
   let t = 'system';

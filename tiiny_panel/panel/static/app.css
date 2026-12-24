@@ -9,7 +9,7 @@
   --border-strong: #cdd2da;
   --text: #151821;
   --muted: #5b6372;
-  --faint: #8b93a1;
+  --faint: #626a79;   /* small grey notes: at least 4.5:1 on every background below */
   --accent: #4f46e5;
   --accent-hover: #4338ca;
   --accent-soft: #eef0ff;
@@ -39,7 +39,7 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #0f1116; --panel: #171a21; --panel-2: #1d2129; --panel-3: #252a34; --border: #2a2f3a; --border-strong: #3a404d;
-    --text: #e8eaf0; --muted: #a0a7b5; --faint: #747c8b; --accent: #8b85ff; --accent-hover: #a29dff; --accent-soft: #24234a;
+    --text: #e8eaf0; --muted: #a0a7b5; --faint: #8a919d; --accent: #8b85ff; --accent-hover: #a29dff; --accent-soft: #24234a;
     --accent-text: #0f1116; --ok: #46c27a; --ok-soft: #13291d; --warn: #e9a640; --warn-soft: #2e2413; --err: #ff6b6b;
     --err-soft: #331819; --info-soft: #172338; --brand-ink: #171a21;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, .3); --shadow: 0 1px 3px rgba(0, 0, 0, .35); --shadow-lg: 0 20px 48px rgba(0, 0, 0, .55);
@@ -48,7 +48,7 @@
 }
 :root[data-theme="dark"] {
   --bg: #0f1116; --panel: #171a21; --panel-2: #1d2129; --panel-3: #252a34; --border: #2a2f3a; --border-strong: #3a404d;
-  --text: #e8eaf0; --muted: #a0a7b5; --faint: #747c8b; --accent: #8b85ff; --accent-hover: #a29dff; --accent-soft: #24234a;
+  --text: #e8eaf0; --muted: #a0a7b5; --faint: #8a919d; --accent: #8b85ff; --accent-hover: #a29dff; --accent-soft: #24234a;
   --accent-text: #0f1116; --ok: #46c27a; --ok-soft: #13291d; --warn: #e9a640; --warn-soft: #2e2413; --err: #ff6b6b;
   --err-soft: #331819; --info-soft: #172338; --brand-ink: #171a21;
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, .3); --shadow: 0 1px 3px rgba(0, 0, 0, .35); --shadow-lg: 0 20px 48px rgba(0, 0, 0, .55);
@@ -770,6 +770,8 @@ details.adv > summary { cursor: pointer; font-size: 13px; color: var(--muted, #8
 .planner-bar { display: flex; gap: 2px; height: 26px; border-radius: 6px; background: var(--panel-2); overflow: hidden; }
 .planner-seg { height: 100%; min-width: 3px; outline: none; }
 .planner-seg:focus-visible, .planner-seg:hover { filter: brightness(1.12); }
+/* the bar clips what lies outside it, so the focus ring is drawn inside the part: light and dark, to show on every model colour */
+.planner-seg:focus-visible { box-shadow: inset 0 0 0 2px var(--panel), inset 0 0 0 4px var(--text); }
 .planner-seg.pending { background: repeating-linear-gradient(45deg, var(--border-strong) 0 4px, transparent 4px 8px); }
 .planner-seg.pending.over { background: repeating-linear-gradient(45deg, var(--err) 0 4px, transparent 4px 8px); }
 .s1 { background: var(--viz-s1); } .s2 { background: var(--viz-s2); } .s3 { background: var(--viz-s3); }

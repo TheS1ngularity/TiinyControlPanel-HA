@@ -123,8 +123,8 @@ image is built (`tiiny_panel/ha/patch_for_ha.py`). Each edit must match exactly,
 - **Microphone features** (dictation, live meeting notes) are untested inside Home Assistant's frame and may not work.
 - **Panel updates come as add-on updates.** The add-on's version says which panel it contains (`1.4.1-ha7` is panel
   1.4.1, add-on revision 7); the panel's own updater is not used. New panel releases are checked for twice a week.
-  One that passes the tests and leaves sign-in, the gateway, the device login and the image untouched is published
-  automatically; any other waits until the maintainer has reviewed it.
+  A new one is tested automatically and then waits until the maintainer has read and merged it; nothing is published
+  without a person.
 
 ## Your data
 

@@ -63,12 +63,13 @@ from pathlib import Path
 if os.name == "nt":  # the in-page terminal needs a Unix pseudo-terminal
     sys.exit("Tiiny Control Panel runs on Linux and macOS. Windows isn't supported yet.")
 
-from tiinyui import (VERSION, activity, agenttools, backup, commands, decide, device, firmware, gateway, history, httpbody, launcher,
-                     mcp, npu, routines, selfupdate, tlscert, tokens, tools, turns, webfetch, websearch)
+from tiinyui import (VERSION, activity, agenttools, backup, cleanup, commands, decide, device, firmware, gateway, hidekey, history,
+                     httpbody, launcher, mcp, npu, routines, selfupdate, tailnet, tlscert, tokens, tools, turns, webfetch, websearch)
 from tiinyui.browserauth import CODE_TTL, DEVICE_CODE_TTL, STORAGE_KEY, BrowserAuth
 from tiinyui.clitools import Runtime
-from tiinyui.common import (BORROWED, USAGE, BadRequest, DeviceError, atomic_write, clamp_int, data_dir, error_message, guess_mime,
-                            mask, network_host_ok, safe_name, valid_id)
+from tiinyui.convert import Converter
+from tiinyui.common import (BORROWED, USAGE, BadRequest, DeviceError, atomic_write, clamp_int, data_dir, disk_full, error_message,
+                            guess_mime, mask, network_host_ok, safe_name, valid_id)
 from tiinyui.device import (FORWARD_HEADERS, MAX_DEVICE_RESPONSE, SERVICES, DeviceConn, build_path, call as device_call,
                             device_json, device_open, discover_devices, multipart_body)
 from tiinyui.device import vault_upload as device_vault_upload
@@ -80,7 +81,7 @@ from tiinyui.meetings import Meetings
 from tiinyui.metrics import Metrics
 from tiinyui.pairing import COOKIE, SERVER_CODE_TTL, Pairing, SetupCode, device_name, lan_ip_towards
 from tiinyui.pty import PtyManager
-from tiinyui.settings import Settings
+from tiinyui.settings import FOUND_OUT, Settings
 from tiinyui.store import Store
 
 APP_DIR = Path(__file__).resolve().parent
@@ -106,6 +107,7 @@ PAIRING: Pairing
 BROWSER: BrowserAuth
 SETUP = None   # server mode: the setup code for the first device (tiinyui/pairing.py SetupCode)
 HTTPD = None
+CONVERT: Converter  # models from Hugging Face, converted here or by the Tiiny (tiinyui/convert/)
 GATEWAY = None  # the gateway for other apps (tiinyui/gateway.py), started in main()
 TURNS = None    # chat replies the panel writes (tiinyui/turns.py), made in main()
 ROUTINES = None  # things the panel does on a schedule (tiinyui/routines.py), started in main()
@@ -148,7 +150,7 @@ def own_cert_names():
     first = me.split(".")[0]
     names = [me, first, first + ".local"] if first and first != "localhost" else []
     names += sorted(SERVER["names"])
-    ips = [lan_ip_towards((DEVCONN.resolve().get("address") or "") if DEVCONN else "")]
+    ips = [lan_ip_towards(DEVCONN.place()["usual"] if DEVCONN else "")]
     url_host = urllib.parse.urlsplit(SERVER["url"]).hostname if SERVER["url"] else ""
     if url_host:
         try:
@@ -345,7 +347,9 @@ RISKY_MIME = ("text/html", "image/svg+xml", "application/xhtml+xml", "text/xml",
 # (it takes file paths), see the API key. They control the device and use the panel's features.
 LAN_FORBIDDEN = ("/api/lan", "/api/shutdown", "/api/launcher", "/api/settings", "/api/device/key", "/api/device/login", "/api/fs/",
                  "/api/cli", "/api/pty", "/api/session", "/api/commands", "/api/files/", "/api/update", "/api/backup",
-                 "/api/apps", "/api/gateway")
+                 "/api/apps", "/api/gateway", "/api/tailscale", "/api/convert")
+# What those started: a device with limited access doesn't see such jobs in the list of jobs, and can't follow or stop them.
+OWNERS_JOBS = ("command", "update", "backup", "convert", "modelfile")
 # Settings that decide which program the panel runs; only changeable when starting it (--tiiny, --cli-config).
 STARTUP_ONLY_SETTINGS = ("tiiny_bin", "cli_config")
 START_ARGS = []  # the start-up options to repeat in the app-menu entry (--tiiny, --cli-config, --port, TLS)
@@ -356,6 +360,12 @@ ALLOW_COMMANDS = False  # --allow-commands: agent mode may run commands and read
 TOOL_OF_ENDPOINT = {"api_history_search": "history", "api_history_read": "history", "api_command_run": "run_command",
                     "api_file_read": "read_file", "api_file_write": "write_file", "api_file_find": "find_files",
                     "api_file_open": "open_on_computer"}
+# Tiiny's own tool only knows your Tiiny's usual address, and sends the API key there. While the Tiiny is reached another way,
+# or it isn't what answers at that address (tiinyui/route.py), only these of its commands run: they don't need the Tiiny,
+# or, like connect, are about a new address.
+TOOL_ANYWHERE = ("cli", "help", "connect", "--help", "-h", "--version")
+TOOL_AWAY = ("This needs Tiiny's own tool, which only knows your Tiiny's usual address, and your Tiiny doesn't answer there right "
+             "now. It works again when you're back.")
 COMMANDS_OFF = ("Commands are switched off. To let agent mode run commands and read and write files on this computer, "
                 "start the panel with python3 tiiny_ui.py --allow-commands. It still asks before every command and file change.")
 
@@ -375,6 +385,11 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         ("GET", r"/api/firmware", "api_firmware"),
         ("POST", r"/api/firmware/(check|install|cancel|reboot)", "api_firmware_action"),
         ("GET", r"/api/discover", "api_discover"),
+        ("GET", r"/api/tailscale", "api_tailscale"),
+        ("GET", r"/api/tailscale/reach", "api_tailscale_reach"),
+        ("POST", r"/api/tailscale/(login|cancel|on|off|logout|auto)", "api_tailscale_action"),
+        ("GET", r"/api/cleanup", "api_cleanup"),
+        ("POST", r"/api/cleanup/(scan|start)", "api_cleanup_action"),
         ("POST", r"/api/dev", "api_dev"),
         ("POST", r"/api/dev/stream", "api_dev_stream"),
         ("GET", r"/api/dev/icon", "api_dev_icon"),
@@ -467,6 +482,19 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         ("POST", r"/api/backup/export", "api_backup_export"),
         ("POST", r"/api/backup/inspect", "api_backup_inspect"),
         ("POST", r"/api/backup/restore", "api_backup_restore"),
+        # models from Hugging Face (tiinyui/convert/). Looking one up and the Tiiny's own import are open to every device;
+        # converting here, model files and the token are not (/api/convert is in LAN_FORBIDDEN)
+        ("POST", r"/api/import/check", "api_import_check"),
+        ("POST", r"/api/import/start", "api_import_start"),
+        ("GET", r"/api/convert", "api_convert"),
+        ("POST", r"/api/convert/(start|continue|forget|install|remove|token)", "api_convert_action"),
+        ("POST", r"/api/convert/folder", "api_convert_folder"),
+        ("GET", r"/api/convert/log/([\w-]+)", "api_convert_log"),
+        ("GET", r"/api/convert/files/([^/]+)", "api_convert_file"),
+        ("POST", r"/api/convert/files/(send|delete)", "api_convert_file_action"),
+        ("POST", r"/api/convert/incoming", "api_convert_incoming"),
+        ("PUT", r"/api/convert/incoming/([\w-]+)/(\d{1,6})", "api_convert_piece"),
+        ("POST", r"/api/convert/incoming/([\w-]+)/(look|add|refuse)", "api_convert_incoming_action"),
         # performance history and the idle watcher
         ("GET", r"/api/metrics", "api_metrics"),
         ("GET", r"/api/metrics/speed", "api_metrics_speed"),
@@ -586,6 +614,7 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
     def dispatch(self, method):
         self._responded = False
         self._sse = False
+        self._relays = False   # does this answer come from the Tiiny? (see outgoing)
         self.device = None
         try:
             host = (self.headers.get("Host") or "").strip().lower()
@@ -687,10 +716,11 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             self.close_connection = True
             traceback.print_exc()
+            text = "This computer's disk is full. Make some room, then try again." if disk_full(e) else f"Internal error: {e}"
             if not self._responded:
-                self.send_json(500, {"error": f"Internal error: {e}"})
+                self.send_json(500, {"error": text})
             elif self._sse:
-                self.sse_safe("error", {"message": f"Internal error: {e}"})
+                self.sse_safe("error", {"message": text})
 
     def send_bytes(self, status, data: bytes, ctype: str, extra=None):
         self.send_response(status)
@@ -704,8 +734,18 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def outgoing(self, text: str) -> str:
+        """JSON on its way to the page: answers of the Tiiny that are passed on never have the API key in them. A device
+        with limited access never gets it in any answer, nor your Tiiny's Tailscale address (tiinyui/hidekey.py)."""
+        limited = self.is_remote()
+        if limited or self._relays:
+            text = hidekey.in_text(text, DEVCONN.place()["key"])
+        if limited:
+            text = hidekey.in_text(text, (SETTINGS.get("tailscale_address"), "its Tailscale address"))
+        return text
+
     def send_json(self, status, obj):
-        self.send_bytes(status, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+        self.send_bytes(status, self.outgoing(json.dumps(obj, ensure_ascii=False)).encode(), "application/json; charset=utf-8")
 
     def send_text(self, status, text):
         self.send_bytes(status, text.encode(), "text/plain; charset=utf-8")
@@ -733,7 +773,7 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         self._sse = True
 
     def sse(self, event, data):
-        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        payload = self.outgoing(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
         self.wfile.write(f"event: {event}\ndata: {payload}\n\n".encode())
 
     def sse_safe(self, event, data):
@@ -930,7 +970,7 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
             "version": VERSION,
             "cli": {"found": bool(RT.bin), "path": RT.bin, "version": RT.cli_version, "note": RT.bin_note,
                     "install_cmd": INSTALL_CMD},
-            "device": DeviceConn.public(DEVCONN.resolve()),
+            "device": self.conn_info(DEVCONN.resolve()),
             "settings": SETTINGS.public(),
             "python": sys.version.split()[0],
             "remote": self.is_remote(),
@@ -939,7 +979,13 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
             "server": SERVER["on"], "container": SERVER["container"],
             "tls": tls_info(self.server.tls_ctx is not None) if self.server_mode() else None,
             "role": (self.device or {}).get("role") if self.server_mode() else None,
+            "converting": getattr(JOBS.running("convert"), "id", None) if not self.is_remote() else None,
         })
+
+    def conn_info(self, info) -> dict:
+        """How your Tiiny is reached, for the page."""
+        limited = self.is_remote()
+        return dict(DeviceConn.public(info, limited), away_ready=not limited and SETTINGS.get("tailscale_auto") and bool(DEVCONN.route.known(info["usual"])))
 
     def api_settings(self, q):
         body = self.read_json()
@@ -956,7 +1002,7 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
             if not isinstance(body["decisions_off"], list):
                 raise BadRequest("decisions_off is a list of decision features.")
             body["decisions_off"] = [f for f in body["decisions_off"] if f in decide.FEATURES]
-        changes = {k: v for k, v in body.items() if k in Settings.FIELDS}
+        changes = {k: v for k, v in body.items() if k in Settings.FIELDS and k not in FOUND_OUT}
         SETTINGS.update(changes)
         if GATEWAY and any(k.startswith("gateway_") for k in changes):
             GATEWAY.apply()
@@ -986,7 +1032,7 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
             password = body = None
         path = DEVCONN.cli_config_path()
         try:
-            device.save_cli_key(path, got["key"], info["address"])
+            device.save_cli_key(path, got["key"], info["usual"])
         except OSError as e:
             return self.send_json(500, {"error": f"Logged in, but the key couldn't be saved in {path} ({e.strerror or e})."})
         if SETTINGS.get("api_key"):   # a key typed under System → Settings would still win over the new one
@@ -994,9 +1040,107 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True, "user": got["user"], "data_state": device.unlock_with_key(DEVCONN.resolve(), got["key"])})
 
     def api_discover(self, q):
+        usual = DEVCONN.place()["usual"]
+        devices = discover_devices(extra_targets=[usual], wait=clamp_int(q.get("wait", ["2"])[0], 1, 8, 2))
+        self.send_json(200, {"devices": devices, "current": usual})
+
+    def api_tailscale(self, q):
+        """Tailscale on your Tiiny, for the card on the Network page (tiinyui/tailnet.py)."""
+        try:
+            out = dict(tailnet.overview(DEVCONN), reachable=True)
+        except DeviceError as e:
+            out = dict(tailnet.this_side(DEVCONN), reachable=False, error=str(e))
+        self.send_json(200, out)
+
+    def api_tailscale_reach(self, q):
+        self.send_json(200, tailnet.reach(DEVCONN))
+
+    def api_tailscale_action(self, action, q):
+        body = self.read_json()
+        if action == "auto":   # use the Tailscale address when the usual one doesn't answer: a setting of the panel
+            SETTINGS.update({"tailscale_auto": body.get("on") is not False})
+            return self.api_tailscale(q)
+        try:
+            out = tailnet.act(DEVCONN, action, confirmed=body.get("confirmed") is True, operation=body.get("operation"))
+        except DeviceError as e:
+            raise BadRequest(str(e))
+        self.send_json(200, out)
+
+    def api_cleanup(self, q):
+        """Disk clean-up on your Tiiny, for the card on the System page (tiinyui/cleanup.py)."""
+        try:
+            out = dict(cleanup.overview(DEVCONN.resolve()), reachable=True)
+        except DeviceError as e:
+            out = {"reachable": False, "error": str(e)}
+        self.send_json(200, out)
+
+    def api_cleanup_action(self, action, q):
+        body = self.read_json()
         info = DEVCONN.resolve()
-        devices = discover_devices(extra_targets=[info["address"]], wait=clamp_int(q.get("wait", ["2"])[0], 1, 8, 2))
-        self.send_json(200, {"devices": devices, "current": info["address"]})
+        try:
+            out = cleanup.scan(info) if action == "scan" else cleanup.start(info, body.get("scan"), body.get("kinds"))
+        except DeviceError as e:
+            raise BadRequest(str(e))
+        self.send_json(200, out)
+
+    # -- API: models from Hugging Face (tiinyui/convert/) ------------------------------------------------
+    def api_import_check(self, q):
+        """A link or a few words: what is it, and which way gets it onto the Tiiny? Changes nothing."""
+        self.send_json(200, CONVERT.check(str(self.read_json().get("text") or ""), limited=self.is_remote()))
+
+    def api_import_start(self, q):
+        self.send_json(200, CONVERT.start_import(str(self.read_json().get("repo") or "")).info())
+
+    def api_convert(self, q):
+        self.send_json(200, CONVERT.overview())
+
+    def api_convert_action(self, action, q):
+        body = self.read_json()
+        if action == "token":
+            token = str(body.get("token") or "").strip()
+            if token:
+                CONVERT.try_token(token)
+            SETTINGS.update({"hf_token": token})
+            return self.send_json(200, {"token": bool(token)})
+        if action == "forget":
+            CONVERT.forget(str(body.get("id") or ""))
+        elif action == "remove":
+            CONVERT.remove_kit()
+        else:
+            job = CONVERT.start(body) if action == "start" else CONVERT.go_on(str(body.get("id") or "")) if action == "continue" else CONVERT.install_kit()
+            return self.send_json(200, job.info())
+        self.send_json(200, CONVERT.overview())
+
+    def api_convert_folder(self, q):
+        self.send_json(200, {"card": CONVERT.folder_card(str(self.read_json().get("folder") or ""))})
+
+    def api_convert_log(self, rid, q):
+        self.send_text(200, CONVERT.log(rid))
+
+    def api_convert_file(self, name, q):
+        self.send_file(str(CONVERT.file(urllib.parse.unquote(name))), urllib.parse.unquote(name), q)
+
+    def api_convert_file_action(self, action, q):
+        name = str(self.read_json().get("name") or "")
+        if action == "send":
+            return self.send_json(200, CONVERT.send_file(name).info())
+        CONVERT.delete_file(name)
+        self.send_json(200, CONVERT.overview())
+
+    def api_convert_incoming(self, q):
+        body = self.read_json()
+        self.send_json(200, CONVERT.receive(body.get("name"), body.get("size")))
+
+    def api_convert_piece(self, fid, n, q):
+        data = b"".join(self.iter_body(128 * 1024 * 1024, "That piece is too large."))
+        self.send_json(200, CONVERT.piece(fid, int(n), data))
+
+    def api_convert_incoming_action(self, fid, action, q):
+        self.read_json()
+        if action == "refuse":
+            CONVERT.refuse_received(fid)
+            return self.send_json(200, {"ok": True})
+        self.send_json(200, CONVERT.received(fid) if action == "look" else CONVERT.add_received(fid).info())
 
     def api_decide(self, q):
         """A decision for one of the page's features (see tiinyui/decide.py). {"unavailable": why} means: fall back."""
@@ -1057,8 +1201,12 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         out = {name: f.result() for name, f in futures.items()}
         if out["sys"].get("gone"):          # TiinyOS 0.1.56 and later have no system status: CPU and RAM are in "npu", the disk is asked of the storage report
             out["disk"] = device.disk_usage(info)
-        out["conn"] = DeviceConn.public(info)
+        out["conn"] = self.conn_info(info)
         out["now"] = self.right_now(info, out)
+        if self.is_remote():
+            now = out["now"]
+            now["tasks"] = [t for t in now["tasks"] if t.get("jobkind") not in OWNERS_JOBS]
+            now.update(busy=bool(now["tasks"]), last=None if (now["last"] or {}).get("jobkind") in OWNERS_JOBS else now["last"])
         out["borrowed"] = METRICS.borrowed_status()
         self.send_json(200, out)
 
@@ -1080,6 +1228,10 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
         if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
             raise BadRequest("Unsupported method")
         path = build_path(body.get("path"), body.get("query"))
+        if self.is_remote() and hidekey.refused(service, path):
+            e = BadRequest("For safety, that only works on a device with full access.")
+            e.status = 403
+            raise e
         headers = {}
         for k, v in (body.get("headers") or {}).items():
             name = FORWARD_HEADERS.get(str(k).lower())
@@ -1114,6 +1266,7 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
 
     def api_dev(self, q):
         body = self.read_json()
+        self._relays = True
         with self.dev_activity(body):
             self.dev_relay(body)
 
@@ -1141,6 +1294,7 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
                 if m and body.get("save_use_remote_name"):
                     name = safe_name(urllib.parse.unquote(m.group(1) or m.group(2))) or name
                 path = RT.new_output_path(name)
+                clean = hidekey.InPieces(DEVCONN.place()["key"])
                 with open(path, "wb") as f:
                     total = 0
                     while True:
@@ -1150,7 +1304,8 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
                         total += len(chunk)
                         if total > MAX_UPLOAD:
                             raise BadRequest("The device sent more data than expected.")
-                        f.write(chunk)
+                        f.write(clean.feed(chunk))
+                    f.write(clean.rest())
                 out["file"] = RT.register(path, os.path.basename(path), "output")
             else:
                 raw = resp.read(MAX_DEVICE_RESPONSE)
@@ -1175,6 +1330,7 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
     def api_dev_stream(self, q):
         """Like /api/dev but relays the response as it arrives (model import progress, ...)."""
         body = self.read_json()
+        self._relays = True
         with self.dev_activity(body):
             self.dev_stream_relay(body)
 
@@ -1394,14 +1550,17 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
     # -- API: background jobs ------------------------------------------------------------
     def _job(self, jid):
         job = JOBS.get(jid)
-        if not job:
+        if not job or not self._may_see(job):
             raise BadRequest("That job no longer exists.")
         return job
+
+    def _may_see(self, job) -> bool:
+        return job.kind not in OWNERS_JOBS or not self.is_remote()
 
     def api_jobs(self, q):
         kind = q.get("kind", [""])[0] or None
         meta = {k[5:]: v[0] for k, v in q.items() if k.startswith("meta.")}
-        self.send_json(200, {"jobs": [j.info() for j in JOBS.list(kind, **meta)]})
+        self.send_json(200, {"jobs": [j.info() for j in JOBS.list(kind, **meta) if self._may_see(j)]})
 
     def api_job(self, jid, q):
         self.send_json(200, self._job(jid).info(with_log=True, with_live=True))
@@ -1422,7 +1581,8 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
 
     def api_job_cancel(self, jid, q):
         self.read_json()
-        self.send_json(200, {"cancelled": JOBS.cancel(jid)})
+        job = JOBS.get(jid)
+        self.send_json(200, {"cancelled": bool(job) and self._may_see(job) and JOBS.cancel(jid)})
 
     # -- API: files on this computer, web pages --------------------------------------------
     def api_fs_list(self, q):
@@ -2009,8 +2169,18 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
                         {"Content-Disposition": f"attachment; filename*=UTF-8''{urllib.parse.quote(name)}"})
 
     # -- API: one-shot CLI commands -------------------------------------------------------
+    @staticmethod
+    def tool_can_run(args):
+        """Refuse a command of Tiiny's own tool while its address for your Tiiny is no good (TOOL_ANYWHERE)."""
+        cmd = next((a for a in args or [] if isinstance(a, str)), "")
+        if cmd not in TOOL_ANYWHERE:
+            info = DEVCONN.resolve()
+            if info["hold"] or info["via"] == "tailscale":
+                raise BadRequest(TOOL_AWAY)
+
     def api_cli(self, q):
         body = self.read_json()
+        self.tool_can_run(body.get("args") if isinstance(body.get("args"), list) else [])
         res = RT.run(body.get("args"), json_out=bool(body.get("json")), yes=bool(body.get("yes")),
                      timeout=clamp_int(body.get("timeout"), 1, 7200, 120))
         self.send_json(200, res)
@@ -2031,6 +2201,7 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
             if args and os.path.basename(args[0]) in ("tiiny", os.path.basename(RT.bin or "tiiny")):
                 args = args[1:]
         expanded, _ = RT.expand(args)
+        self.tool_can_run(expanded)
         argv = RT.argv(expanded)
         s = PTYS.start(argv, RT.env(tty=True), RT.cwd,
                        clamp_int(body.get("cols"), 20, 400, 100), clamp_int(body.get("rows"), 5, 200, 30))
@@ -2153,7 +2324,7 @@ def lan_start():
     with LAN_LOCK:
         if LAN["server"]:
             return
-        ip = lan_ip_towards(DEVCONN.resolve().get("address") or "")
+        ip = lan_ip_towards(DEVCONN.place()["usual"])
         if not ip:
             LAN["error"] = "Couldn't find this computer's address on your network."
             raise BadRequest(LAN["error"])
@@ -2235,7 +2406,7 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    global SETTINGS, RT, DEVCONN, STORE, PROJECTS, REVIEWS, GALLERY, STUDIO, MEETINGS, METRICS, PAIRING, BROWSER, HTTPD, VERBOSE, ALLOW_COMMANDS, GATEWAY, TURNS, ROUTINES, SETUP
+    global SETTINGS, RT, DEVCONN, CONVERT, STORE, PROJECTS, REVIEWS, GALLERY, STUDIO, MEETINGS, METRICS, PAIRING, BROWSER, HTTPD, VERBOSE, ALLOW_COMMANDS, GATEWAY, TURNS, ROUTINES, SETUP
     if sys.argv[1:2] == ["mcp"]:   # python3 tiiny_ui.py mcp: the stdio bridge for AI assistants (tiinyui/mcp.py)
         sys.exit(mcp.bridge_main(sys.argv[2:]))
     if sys.argv[1:2] == ["pair"]:  # python3 tiiny_ui.py pair: a sign-in link for a device (server mode)
@@ -2313,6 +2484,7 @@ def main():
         SETTINGS.override("cli_config", os.path.expanduser(args.cli_config))
     RT = Runtime(SETTINGS, args.tiiny)
     DEVCONN = DeviceConn(SETTINGS)
+    CONVERT = Converter(DEVCONN, SETTINGS, JOBS)
     STORE = Store(data_dir())
     decide.use_settings(SETTINGS)
     PROJECTS = Projects(STORE, DEVCONN, JOBS, RT)
@@ -2359,12 +2531,12 @@ def main():
             sys.exit(f"Couldn't set up HTTPS: {e}. Start with --no-tls (TIINY_UI_TLS=off) for plain HTTP.")
     port = httpd.server_address[1]
     url = f"http://127.0.0.1:{port}/" if loopback else f"http://{args.host}:{port}/"
-    dev = DEVCONN.resolve()
+    dev = DEVCONN.place()
     if args.gateway_port:
         SETTINGS.override("gateway_port", args.gateway_port)
     apps = gateway.Apps(CONFIG_DIR / "apps.json")
     GATEWAY = gateway.Gateway(DEVCONN, SETTINGS, apps, tls=TLS, verbose=VERBOSE,
-                              lan_ip=lambda: lan_ip_towards(DEVCONN.resolve().get("address") or ""), names=SERVER["names"],
+                              lan_ip=lambda: lan_ip_towards(DEVCONN.place()["usual"]), names=SERVER["names"],
                               mcp=mcp.Server(tools.Toolbox(DEVCONN, SETTINGS, GALLERY, RT, apps=apps)).handle)
     GATEWAY.metrics = METRICS   # the Speed card also counts replies passed on for apps
     GATEWAY.apply()
@@ -2373,7 +2545,7 @@ def main():
 
     print(f"Tiiny Control Panel {VERSION}" + (" (server mode" + (", in a container)" if SERVER["container"] else ")") if args.server else ""))
     print(f"  tiiny CLI : {RT.bin or 'not found (interactive features need it)'}" + (f"  ({RT.cli_version})" if RT.cli_version else ""))
-    print(f"  device    : {dev['address'] or 'not set up'}" + (f"  (from {dev['sources']['address']})" if dev["address"] else ""))
+    print(f"  device    : {dev['usual'] or 'not set up'}" + (f"  (from {dev['sources']['address']})" if dev["usual"] else ""))
     print(f"  API key   : {'found in ' + dev['sources']['key'] if dev['key'] else 'missing (log in from the Account page)'}")
     print(f"  your data : {STORE.root}")
     if port != args.port:
@@ -2436,6 +2608,7 @@ def main():
         pass
     finally:
         print("\nShutting down…")
+        CONVERT.close()
         lan_stop()
         GATEWAY.stop_all()
         PTYS.kill_all()

@@ -32,12 +32,14 @@ from pathlib import Path
 
 from . import VERSION
 from .common import BadRequest, valid_id
+from .settings import FOUND_OUT
 from .store import COLLECTIONS
 
 KIND = "tiiny-control-panel/panel-data"
 FORMAT = 1
-SECRET_SETTINGS = ("api_key", "search_brave_key")   # never written to a backup
+SECRET_SETTINGS = ("api_key", "search_brave_key", "hf_token")   # never written to a backup
 STARTUP_SETTINGS = ("tiiny_bin", "cli_config")       # only set when starting the panel
+LEFT_OUT = SECRET_SETTINGS + STARTUP_SETTINGS + FOUND_OUT   # FOUND_OUT: what the panel finds out about your Tiiny by itself
 APP_SETTINGS = ("gateway_enabled", "gateway_port", "gateway_lan", "gateway_keyless_ollama")   # restored with the apps
 APPS_FILE = "apps.json"                              # the apps on Integrations, at the ZIP's root
 MAX_APPS_FILE = 4 * 1024 ** 2
@@ -77,7 +79,7 @@ def summary(store) -> dict:
 
 
 def clean_settings(settings) -> dict:
-    return {k: settings.get(k) for k in settings.FIELDS if k not in SECRET_SETTINGS + STARTUP_SETTINGS}
+    return {k: settings.get(k) for k in settings.FIELDS if k not in LEFT_OUT}
 
 
 def export(store, settings, out_path, *, metrics=False, apps=None, job=None) -> dict:
@@ -318,7 +320,7 @@ def restore(store, settings, path, *, mode="merge", with_settings=False, apps=No
             except ValueError:
                 data = None
             if isinstance(data, dict):
-                saved = {k: v for k, v in data.items() if k in settings.FIELDS and k not in SECRET_SETTINGS + STARTUP_SETTINGS}
+                saved = {k: v for k, v in data.items() if k in settings.FIELDS and k not in LEFT_OUT}
         apps_done = None
         if found is not None:
             if mode == "replace" and apps.path.exists():   # like the data: what's replaced can be put back by hand

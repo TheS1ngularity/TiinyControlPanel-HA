@@ -520,13 +520,21 @@ function gauge({label, pct, value, sub}) {
     progressBar(pct ?? 0, {cls: level, meter: true, label, text: [value ?? (pct == null ? 'unknown' : `${Math.round(pct)}%`), typeof sub === 'string' ? sub : ''].filter(Boolean).join(', ')}));
 }
 function segmented(options, current, onChange) {
-  const wrap = h('div', {class: 'seg', role: 'tablist'});
+  const wrap = h('div', {class: 'seg', role: 'tablist', onkeydown: e => {   // arrow keys go from tab to tab; Enter opens the one you're on
+    const tabs = [...wrap.children], at = tabs.indexOf(document.activeElement);
+    const to = {ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: tabs.length - 1}[e.key];
+    if (at < 0 || to === undefined) return;
+    e.preventDefault();
+    tabs[(to + tabs.length) % tabs.length].focus();
+  }});
   const render = () => {
+    const here = wrap.contains(document.activeElement);
     clear(wrap);
     for (const [value, label, n] of options) {
       wrap.append(h('button', {type: 'button', role: 'tab', class: value === current ? 'active' : '', 'aria-selected': String(value === current),
         onclick: () => { if (current !== value) { current = value; render(); onChange(value); } }}, label, n != null && h('span', {class: 'n'}, String(n))));
     }
+    if (here) wrap.querySelector('.active')?.focus({preventScroll: true});   // it was just pressed: the keyboard stays there
   };
   wrap.set = (value, newOptions) => { current = value; if (newOptions) options = newOptions; render(); };
   render();
@@ -982,6 +990,7 @@ async function refreshOverview() {
     }
     S.deviceId = o.account?.json?.device_id || o.device?.json?.device_id || S.deviceId;
   }
+  if (o) { noteRoute(o.conn); if (S.health) S.health.device = o.conn; }
   const prev = S.state;
   S.state = computeState(o);
   S.stateSince = S.state === prev && S.stateSince ? S.stateSince : Date.now();
@@ -1019,15 +1028,16 @@ function updatePill() {
   const text = pill.querySelector('.pill-text');
   const n = S.running.size;
   const labels = {
-    online: [`${S.overview?.device?.json?.device_name || 'Connected'} · ${n} loaded`, 'online'],
+    online: [`${S.overview?.device?.json?.device_name || S.overview?.account?.json?.user_info?.device_name || 'Connected'} · ${n} loaded`, 'online'],
     login: ['Log in required', 'warn'], setup: ['No device set up', 'warn'],
     locked: ['Locked · log in to unlock', 'warn'], starting: ['Starting up…', 'warn'],
     offline: ['Device offline', 'offline'], server: ['Panel server stopped', 'offline'], unknown: ['Checking…', ''],
   };
   const [label, cls] = labels[S.state] || labels.unknown;
-  text.textContent = label;
+  const conn = S.overview?.conn, away = conn?.via === 'tailscale';
+  text.textContent = away && S.state === 'online' ? `${label} · Tailscale` : label;
   pill.className = `pill ${cls}`;
-  pill.title = S.overview?.conn?.address ? `Device ${S.overview.conn.address}` : 'Device status';
+  pill.title = away ? `Over Tailscale: your Tiiny doesn’t answer at ${conn.usual}` : conn?.address ? `Device ${conn.address}` : 'Device status';
   // The phone layout's top bar: just the dot while all is well, a word when something needs you.
   const mini = $('#device-pill-mini');
   if (mini) {
@@ -1411,45 +1421,6 @@ async function cancelDownload(id, name) {
   Downloads.poll();
 }
 
-async function importModel() {
-  const v = await formDialog({title: 'Import a model from Hugging Face', submitLabel: 'Import', size: 'wide',
-    intro: h('div', {class: 'stack-sm'}, h('p', {}, 'Tiiny downloads the repository, converts it, and adds it to your models.'),
-      h('p', {class: 'muted small'}, 'Supported: fine-tunes of Qwen3.5-9B and Z-Image-Turbo in safetensors format. The device needs internet access.')),
-    fields: [
-      {name: 'url', label: 'Hugging Face URL', placeholder: 'https://huggingface.co/your-name/your-model', required: true,
-        validate: v => /^https:\/\/huggingface\.co\/[^/\s]+\/[^/\s]+/.test(v) ? '' : 'Paste a model URL like https://huggingface.co/owner/model'},
-      {name: 'desc', label: 'Description (optional)', type: 'textarea', rows: 3, maxlength: 3000},
-    ]});
-  if (!v) return;
-  const log = h('div', {class: 'log-box'}, 'Starting import…\n');
-  const bar = progressBar(0, {indeterminate: true});
-  const status = h('div', {class: 'small muted'}, 'Contacting the device…');
-  const controller = new AbortController();
-  const m = modal({title: 'Importing model', body: h('div', {class: 'stack'}, status, bar, log), size: 'wide',
-    actions: [h('button', {class: 'btn', type: 'button', onclick: () => m.close()}, 'Close')], onClose: () => controller.abort()});
-  const line = text => { log.textContent += text + '\n'; log.scrollTop = log.scrollHeight; };
-  const handle = raw => {
-    let obj = null;
-    try { obj = JSON.parse(raw); } catch { /* plain text */ }
-    if (obj && typeof obj === 'object') {
-      const pct = num(pick(obj, 'progress', 'percent', 'percentage'));
-      const msg = pick(obj, 'message', 'msg', 'stage', 'status', 'step');
-      if (pct !== null) setProgress(bar, pct);
-      if (msg) status.textContent = `${msg}${pct !== null ? ` · ${Math.round(pct)}%` : ''}`;
-      line(msg ? `${msg}${pct !== null ? ` (${pct}%)` : ''}` : raw);
-    } else line(raw);
-  };
-  try {
-    const res = await devStream('/api/v1/models/import', {method: 'POST', json: {hf_url: v.url, model_desc: v.desc || ''}, label: 'Import model', signal: controller.signal},
-      (ev, d) => { if (ev === 'line') handle(d.text); else if (ev === 'event') handle(d.data); else if (ev === 'start') status.textContent = 'Importing…'; });
-    bar.classList.remove('indeterminate');
-    if (res.ok) { setProgress(bar, 100); status.textContent = 'Import finished.'; toast('Model imported', 'ok'); refreshModels(); }
-    else { status.textContent = 'Import failed.'; line(`Error: ${res.error}`); bar.classList.add('err'); }
-  } catch (e) {
-    if (e.name !== 'AbortError') { line(`Error: ${e.message}`); status.textContent = 'Import failed.'; }
-  }
-}
-
 /* Restart and shut down go through the Tiiny's update service, which TiinyOS has had since 0.1.38 and which is where
    0.1.56 and later do it. A device without it is asked the way older versions were. */
 async function devicePower(what, label) {
@@ -1462,14 +1433,15 @@ async function devicePower(what, label) {
 }
 
 async function restartDevice() {
-  const ok = await confirmDialog({title: 'Restart your Tiiny?', confirmLabel: 'Restart', message: 'Running tasks stop and loaded models are unloaded. The device is back in about a minute.'});
+  const ok = await confirmDialog({title: 'Restart your Tiiny?', confirmLabel: 'Restart',
+    message: h('div', {class: 'stack-sm'}, h('p', {}, 'Running tasks stop and loaded models are unloaded. The device is back in about a minute.'), awayWarning())});
   if (!ok) return;
   const r = await devicePower('reboot', 'Restart device');
   if (r.ok) toast('Restarting…', 'ok', {detail: 'This page reconnects automatically once the device is back.'});
 }
 async function shutdownDevice() {
   const ok = await confirmDialog({title: 'Shut down your Tiiny?', danger: true, confirmLabel: 'Shut down',
-    message: h('div', {class: 'stack-sm'}, h('p', {}, 'Running tasks stop and the device powers off.'), h('p', {}, h('strong', {}, 'Keep the power connected until the indicator light turns off.')))});
+    message: h('div', {class: 'stack-sm'}, h('p', {}, 'Running tasks stop and the device powers off.'), h('p', {}, h('strong', {}, 'Keep the power connected until the indicator light turns off.')), awayWarning('Once it’s off, someone has to switch it on at home. Then'))});
   if (!ok) return;
   const r = await devicePower('shutdown', 'Shut down device');
   if (r.ok) toast('Shutting down…', 'ok', {detail: 'Wait for the indicator light to turn off before unplugging.'});
@@ -1773,7 +1745,8 @@ function renderBanner(el, o) {
       h('span', {class: 'small'}, 'Connect your Tiiny over USB-C or put it on your network, then find it here.')),
       btn('Find my Tiiny', () => go('network'), {kind: 'primary', icon: 'scan'})));
   } else if (st === 'offline') {
-    el.append(h('div', {class: 'banner err'}, icon('alert'), h('div', {class: 'text'}, h('strong', {}, `Can’t reach your Tiiny at ${o?.conn?.address}`),
+    const title = {other: 'Your Tiiny isn’t at its usual address', unsure: 'Making sure it’s your Tiiny'}[o?.conn?.hold] || `Can’t reach your Tiiny at ${o?.conn?.usual || o?.conn?.address}`;
+    el.append(h('div', {class: 'banner err'}, icon('alert'), h('div', {class: 'text'}, h('strong', {}, title),
       h('span', {class: 'small'}, o?.sys?.error || o?.device?.error || 'Check that it is powered on and on the same network.')),
       btn('Find devices', () => go('network'), {icon: 'scan'})));
   } else if (st === 'locked') {
@@ -1804,12 +1777,14 @@ function renderDevice(el, o) {
   const usb = d.usb || {};
   const transport = (d.transport || []).join(', ').toUpperCase();
   const npu = o.npu?.json?.npu || {};
+  const away = o.conn.via === 'tailscale';
   el.append(h('div', {class: 'stack'},
     h('div', {class: 'row'}, h('div', {class: 'model-icon', style: {color: 'var(--accent)'}}, icon('cpu')),
-      h('div', {class: 'model-title'}, h('strong', {}, d.device_name || acct.user_info?.device_name || 'Tiiny'), h('span', {class: 'mono'}, o.conn.address)),
+      h('div', {class: 'model-title'}, h('strong', {}, d.device_name || acct.user_info?.device_name || 'Tiiny'), away ? h('span', {}, 'over Tailscale') : h('span', {class: 'mono'}, o.conn.address)),
       badge(...({online: ['Online', 'ok'], locked: ['Locked', 'warn'], starting: ['Starting', 'warn'], login: ['Log in', 'warn']}[S.state] || ['Offline', 'err']))),
     kvList([
-      ['Address', h('span', {}, h('code', {}, o.conn.address), h('span', {class: 'faint small'}, `  from ${o.conn.sources.address || 'settings'}`))],
+      ['Address', h('span', {}, h('code', {}, o.conn.address), h('span', {class: 'faint small'}, away ? '  over Tailscale' : `  from ${o.conn.sources.address || 'settings'}`))],
+      ['Usual address', away ? h('span', {}, h('code', {}, o.conn.usual), h('span', {class: 'faint small'}, '  doesn’t answer')) : null],
       ['Connection', transport ? `${transport}${usb.active ? ' · USB-C link active' : ''}` : null],
       ['NPU', npu.status_message || npu.status],
       ['Account', acct.user_info?.user_name],
@@ -2060,7 +2035,7 @@ function viewModels(root, ctx) {
   const SORTS = [['recommended', 'Recommended'], ['downloads', 'Most downloaded'], ['trending', 'Trending'], ['likes', 'Most liked'], ['name', 'Name']];
   let sort = sessionStorage.getItem('tiiny.storeSort');
   if (!SORTS.some(([k]) => k === sort)) sort = 'recommended';
-  const seg = segmented([['library', 'On this device'], ['store', 'Model store']], tab, t => { tab = t; type = 'all'; sessionStorage.setItem('tiiny.modelsTab', t); if (t === 'store' && !S.store) refreshStore(); render(); });
+  const seg = segmented([['library', 'On this device'], ['store', 'Model store'], ['convert', 'Convert a model']], tab, t => { tab = t; type = 'all'; sessionStorage.setItem('tiiny.modelsTab', t); if (t === 'store' && !S.store) refreshStore(); render(); });
   const sortSel = h('select', {class: 'input sm', style: {width: 'auto'}, 'aria-label': 'Sort store models',
     onchange: e => { sort = e.target.value; sessionStorage.setItem('tiiny.storeSort', sort); render(); }},
     SORTS.map(([v, l]) => h('option', {value: v, selected: v === sort}, l)));
@@ -2072,11 +2047,12 @@ function viewModels(root, ctx) {
   const renderPlanner = () => { if (typeof npuPlanner === 'function' && S.modelsAt) redraw(plannerBox, el => el.append(npuPlanner())); };
   ctx.on('running', renderPlanner);
   ctx.on('models', renderPlanner);
+  const search = searchBox('Search models…', v => { query = v.toLowerCase(); render(); }, startQuery), convertBox = h('div', {class: 'stack', hidden: true});
+  const reload = iconBtn('refresh', 'Refresh', async () => { await Promise.all([refreshModels(), refreshRunning(), tab === 'store' ? refreshStore() : null, Downloads.poll()]); }, {small: false});
+  let converting = false;   // the third tab is a page of its own (convert.js): made when it's opened the first time
   root.append(
-    h('div', {class: 'toolbar'}, seg, searchBox('Search models…', v => { query = v.toLowerCase(); render(); }, startQuery), sortSel, h('span', {class: 'spacer'}),
-      btn('Import from Hugging Face', importModel, {icon: 'download', kind: 'ghost'}),
-      iconBtn('refresh', 'Refresh', async () => { await Promise.all([refreshModels(), refreshRunning(), tab === 'store' ? refreshStore() : null, Downloads.poll()]); }, {small: false})),
-    memRow, dlBox, chips, body);
+    h('div', {class: 'toolbar'}, seg, search, sortSel, h('span', {class: 'spacer'}), reload),
+    memRow, dlBox, chips, body, convertBox);
 
   function list() { return tab === 'store' ? (S.store || []) : S.models; }
   /* The list is drawn anew while a model loads or downloads and when a filter is chosen: the keyboard focus stays on
@@ -2085,6 +2061,13 @@ function viewModels(root, ctx) {
   function draw() {
     sortSel.hidden = tab !== 'store';
     memRow.hidden = tab !== 'library';
+    search.hidden = chips.hidden = body.hidden = reload.hidden = tab === 'convert';
+    convertBox.hidden = tab !== 'convert';
+    if (tab === 'convert') {
+      renderDownloads();
+      if (!converting) { converting = true; viewConvert(convertBox, ctx); }
+      return;
+    }
     renderPlanner();
     renderDownloads();
     const all = list();
@@ -3441,6 +3424,7 @@ function viewNetwork(root, ctx) {
   root.append(
     card({title: 'Wi-Fi', ic: 'wifi', sub: 'The device needs internet access to download models, update, and use connectors', actions: [iconBtn('refresh', 'Refresh', () => loadWifi())]},
       h('div', {class: 'stack'}, wifiBody, netsBody)),
+    ...(S.health?.remote ? [] : [tailscaleCard(ctx)]),
     card({title: 'Which Tiiny this panel uses', ic: 'cpu', actions: [btn('Scan for devices', () => scan(), {small: true, icon: 'scan', kind: 'primary'})]}, devBody));
 
   async function loadWifi() {
@@ -3495,17 +3479,19 @@ function viewNetwork(root, ctx) {
     setTimeout(loadWifi, 2500);
   }
 
+  let drawn = '';
   function renderDevice(found) {
     clear(devBody);
     const conn = S.health?.device || {};
+    drawn = `${conn.usual} ${conn.via}`;
     devBody.append(h('div', {class: 'stack'},
-      kvList([['Current address', conn.address ? h('code', {}, conn.address) : 'not set'], ['Comes from', conn.sources?.address || null], ['API key', conn.key_set ? `${conn.key_hint} (${conn.sources?.key})` : 'missing']]),
+      kvList([['Current address', conn.usual ? h('code', {}, conn.usual) : 'not set'], ['Reached now', conn.via === 'tailscale' ? 'over Tailscale, because it doesn’t answer at that address' : null], ['Comes from', conn.sources?.address || null], ['API key', conn.key_set ? `${conn.key_hint} (${conn.sources?.key})` : 'missing']]),
       found === undefined ? null : found === null ? loadingBlock('Looking for Tiiny devices on your network and USB-C…') : !found.length
         ? h('p', {class: 'muted'}, 'No devices answered. Check the device is on and connected, or enter its address below.')
         : h('div', {class: 'net-list'}, found.map(d => {
           const addrs = [...new Set([...(d.addresses || []), d.usb?.active ? d.usb.device_ip : null].filter(Boolean))];
           return h('div', {class: 'net'}, icon('cpu'), h('div', {class: 'spacer'}, h('strong', {}, d.device_name || d.hostname || 'Tiiny'), h('div', {class: 'cell-sub'}, [d.serial_number, (d.transport || []).join('/')].filter(Boolean).join(' · '))),
-            addrs.map(a => a === conn.address ? badge(`${a} · in use`, 'ok') : btn(`Use ${a}`, () => useAddress(a), {small: true})));
+            addrs.map(a => a === conn.usual ? badge(`${a} · in use`, 'ok') : btn(`Use ${a}`, () => useAddress(a), {small: true})));
         })),
       h('form', {class: 'row wrap', onsubmit: e => { e.preventDefault(); const v = e.target.elements.addr.value.trim(); if (v) useAddress(v); }},
         h('input', {class: 'input', name: 'addr', placeholder: 'Device IP address, e.g. 192.168.1.50', style: {maxWidth: '320px'}}), btn('Connect', null, {type: 'submit'})),
@@ -3532,6 +3518,10 @@ function viewNetwork(root, ctx) {
 
   loadWifi();
   (S.health ? Promise.resolve() : refreshHealth()).then(() => ctx.alive() && renderDevice(undefined));
+  ctx.on('overview', () => {   // away from home, or back: say how your Tiiny is reached now
+    const conn = S.health?.device;
+    if (conn && drawn && drawn !== `${conn.usual} ${conn.via}` && !devBody.contains(document.activeElement)) renderDevice(undefined);
+  });
 }
 
 /* ------------------------------------------------------------------ Account */
@@ -3553,7 +3543,7 @@ function viewAccount(root, ctx) {
     const kv = info.ok ? (info.kv || {}) : {};
     const term = (args, title, hint, after) => () => openTerminal({args, title, hint, onExit: code => { if (code === 0) { refreshHealth(); refreshOverview().then(() => ctx.alive() && loadAccount()); if (after) after(); } }});
     clear(acctBody).append(h('div', {class: 'stack'},
-      kvList([['Username', acct.user_info?.user_name || kv.Username], ['Email', kv.Email || h('span', {class: 'muted'}, 'none bound')], ['Device', acct.user_info?.device_name],
+      kvList([['Username', acct.user_info?.user_name || kv.Username], ['Email', kv.Email || (info.ok ? h('span', {class: 'muted'}, 'none bound') : null)], ['Device', acct.user_info?.device_name],
         ['Device ID', acct.device_id], ['Signed in', S.health?.device?.key_set ? `yes (key from ${S.health.device.sources.key})` : 'no']]),
       h('div', {class: 'row wrap'},
         btn('Log in', () => loginDialog({onDone: () => ctx.alive() && loadAccount()}), {kind: 'primary', icon: 'login', small: true}),
@@ -3584,7 +3574,8 @@ function viewAccount(root, ctx) {
         conn.key_set ? iconBtn('eye', 'Reveal', async () => { if (!revealed) revealed = (await api('/api/device/key')).key; keyInput.value = keyInput.value === revealed ? conn.key_hint : revealed; }, {kind: '', small: false}) : null,
         conn.key_set ? iconBtn('copy', 'Copy key', async () => { if (!revealed) revealed = (await api('/api/device/key')).key; copyText(revealed, 'API key copied'); }, {kind: '', small: false}) : null)),
       h('div', {class: 'field'}, h('label', {}, 'OpenAI-compatible base URL'), h('div', {class: 'copy-row'}, h('input', {class: 'input', readOnly: true, value: base}), iconBtn('copy', 'Copy', () => copyText(base, 'Base URL copied'), {kind: '', small: false})),
-        h('small', {class: 'hint'}, 'Chat, embeddings, images, speech and transcription. The model ID “default” uses whatever is loaded.')),
+        h('small', {class: 'hint'}, 'Chat, embeddings, images, speech and transcription. The model ID “default” uses whatever is loaded.',
+          conn.away_ready ? [' Away from home, other devices use your Tiiny’s Tailscale address: ', h('a', {href: '#/network'}, 'Network → Tailscale'), '.'] : null)),
       h('div', {class: 'code-block'}, iconBtn('copy', 'Copy code', () => copyText(snippet, 'Code copied')), snippet),
       h('p', {class: 'muted small'}, 'Anthropic- and Ollama-compatible endpoints exist too; see the ', h('a', {href: `${DOCS_URL}#/inference`, target: '_blank', rel: 'noopener'}, 'inference docs'), '.')));
   }
@@ -3682,9 +3673,8 @@ function cliMissingCard() {
     h('p', {class: 'muted small'}, 'Then reload this page. If it is installed somewhere unusual, start the panel with python3 tiiny_ui.py --tiiny PATH.')));
 }
 
-/* System → Firmware: TiinyOS updates through the device's own upgrade service (tiinyui/firmware.py). The tiiny
-   CLI's `upgrade` gets HTTP 404 from the new upgrade service on TiinyOS 0.1.38, so the CLI is only the fallback for
-   devices without it. Install = the panel's server downloads the update to the device, then installs it (the device
+/* System → Firmware: TiinyOS updates through the device's own upgrade service (tiinyui/firmware.py). Service 0.1.60 and
+   older can't install newer versions that way: those get the link to Tiiny's guide. Install = the panel's server downloads the update to the device, then installs it (the device
    only installs what it downloaded and verified first); this card follows both, through the restart. */
 function firmwareCard(ctx) {
   const body = h('div', {class: 'stack'}, loadingBlock('Checking your Tiiny’s version…'));
@@ -3692,8 +3682,9 @@ function firmwareCard(ctx) {
   let phase = 'idle', since = 0, sawDown = false;   // 'starting': Install was pressed; 'restarting': Restart now was pressed
   let upId = '', watchId = '', target = '', lostSince = 0;   // the panel's update (download, then install); a device job started elsewhere
   const running = u => u?.status === 'running';
-  const viaCli = () => btn('Check for updates', () => openTerminal({args: ['upgrade'], title: 'Firmware upgrade',
-    hint: 'The CLI checks for a new version and asks before installing it.'}), {icon: 'download'});
+  const guideLink = () => h('a', {class: 'btn primary', href: st.guide, target: '_blank', rel: 'noopener noreferrer'}, icon('book'), h('span', {}, 'Open Tiiny’s update guide'));
+  const care = () => h('div', {class: 'banner warn small'}, icon('alert'), h('div', {class: 'text'}, h('strong', {}, 'Don’t cut the power during the update'),
+    'If an error appears or the connection drops, keep your Tiiny powered on and wait at least 5 minutes: it tries again by itself. If nothing happens by then, try restarting it. Without power at the wrong moment it may not start any more.'));
   const loginHint = () => h('p', {class: 'small muted'}, 'If your Tiiny asks you to log in after it restarts, log in under ',
     h('a', {href: '#/account'}, 'Account'), '; the update then finishes by itself.');
 
@@ -3759,16 +3750,15 @@ function firmwareCard(ctx) {
       const waiting = running(up) && up.step === 'download';   // during the download it's a dropped connection, not a restart
       body.append(h('div', {class: 'stack-sm', 'aria-live': 'polite'}, h('strong', {}, waiting ? 'Waiting for your Tiiny to answer' : 'Your Tiiny is restarting'),
         progressBar(0, {indeterminate: true}),
-        h('p', {class: 'small muted'}, 'This page reconnects by itself. Keep your Tiiny powered on and connected.'),
+        h('p', {class: 'small muted'}, 'This page reconnects by itself.'), care(),
         lostSince && Date.now() - lostSince > 10 * 60000 ? h('p', {class: 'small'}, 'This is taking longer than usual. Check that your Tiiny is on and connected to your network.') : null,
         waiting ? null : loginHint()));
       return;
     }
     if (!st) { body.append(loadingBlock('Checking your Tiiny’s version…')); return; }
     if (st.reachable === false) { body.append(errorBlock(st.error || 'No answer from your Tiiny.', {title: 'Couldn’t reach your Tiiny', retry: () => load().catch(() => {})})); return; }
-    if (st.service === 'none') {
-      body.append(h('p', {class: 'muted small'}, 'Checks for a new TiinyOS version and installs it with the tiiny CLI. Keep the device powered during the upgrade; it restarts at the end.'),
-        h('div', {}, viaCli()));
+    if (st.service === 'none') {   // before 0.1.38: no update service
+      body.append(st.current ? kvList([['Installed', st.current]]) : '', h('p', {}, 'This TiinyOS version can’t be updated from here. Tiiny has a guide for updating it with your computer.'), h('div', {}, guideLink()));
       return;
     }
     const checked = st.fetched_at ? fmtAgo(String(st.fetched_at).replace(/(\.\d{3})\d+/, '$1')) : '—';
@@ -3798,7 +3788,8 @@ function firmwareCard(ctx) {
           : h('p', {class: 'small muted'}, `Updating to ${target || (job && job.target_version) || st.latest}. ` + (downloading
             ? 'Keep your Tiiny on, and keep this panel running until the download has finished. You can leave this page.'
             : st.restart_requested ? 'Your Tiiny restarts in a moment. Keep it powered on and connected.'
-            : 'Keep your Tiiny powered on and connected. It finishes the update by itself; you can leave this page.')),
+            : 'It finishes the update by itself; you can leave this page.')),
+        st.needs_restart ? null : care(),
         job?.restart_hint && !st.needs_restart ? loginHint() : null,
         canStop ? h('div', {}, btn('Stop the update', stopUpdate, {small: true, kind: 'ghost', icon: 'x'})) : null));
       return;
@@ -3819,10 +3810,11 @@ function firmwareCard(ctx) {
         rel.subtitle ? h('span', {class: 'small muted'}, rel.subtitle) : null,
         rel.notes ? h('div', {class: 'md fw-notes', html: renderMarkdown(rel.notes)}) : null,
         st.blocked ? h('div', {class: 'banner warn small'}, icon('alert'), h('div', {class: 'text'}, st.blocked)) : null,
-        h('div', {class: 'row wrap'}, btn(`Install ${st.latest}`, install, {kind: 'primary', icon: 'download', disabled: !st.can_install}),
+        h('div', {class: 'row wrap'}, st.guide ? guideLink() : btn(`Install ${st.latest}`, install, {kind: 'primary', icon: 'download', disabled: !st.can_install}),
           btn('Check again', check, {kind: 'ghost', icon: 'refresh'}))));
     } else if (!st.pending_activation) {
-      body.append(h('div', {class: 'row wrap', style: {alignItems: 'center'}}, badge('Up to date', 'ok', 'check'), h('span', {class: 'spacer'}),
+      if (st.guide) body.append(h('p', {class: 'small'}, st.blocked || 'Newer versions may exist. Your version can’t install them from here; Tiiny has a guide for it.'), h('div', {}, guideLink()));
+      body.append(h('div', {class: 'row wrap', style: {alignItems: 'center'}}, st.guide ? null : badge('Up to date', 'ok', 'check'), h('span', {class: 'spacer'}),
         btn('Check for updates', check, {small: true, kind: 'ghost', icon: 'refresh'})));
     }
   }
@@ -3836,7 +3828,7 @@ function firmwareCard(ctx) {
     const v = st.latest;
     const ok = await confirmDialog({title: `Install update ${v}?`, confirmLabel: `Install ${v}`, message: h('div', {class: 'stack-sm'},
       h('p', {}, 'Your Tiiny downloads the update, installs it and restarts. Running tasks stop and loaded models are unloaded.'),
-      h('p', {}, h('strong', {}, 'Keep it powered on and connected until the update has finished.')),
+      care(), awayWarning('After the update'),
       h('p', {class: 'muted small'}, 'This can take a while. You can leave this page; keep this panel running until the download has finished.'))});
     if (!ok) return;
     outcome = null;
@@ -3867,7 +3859,9 @@ function firmwareCard(ctx) {
 
   ctx.every(2500, () => { if (phase !== 'idle' || upId || watchId || lostSince || running(up) || st?.job?.active) load().catch(() => {}); });
   load().catch(e => { if (ctx.alive()) clear(body).append(errorBlock(e.message, {title: 'Couldn’t check for updates', retry: () => load().catch(() => {})})); });
-  return card({title: 'Firmware', ic: 'shield'}, body);
+  const c = card({title: 'Firmware', ic: 'shield'}, body);
+  c.id = 'firmware-card';
+  return c;
 }
 
 /* The panel itself (tiinyui/selfupdate.py): its version, and updating it from GitHub. It only asks GitHub when you press
@@ -4153,8 +4147,8 @@ function viewSystem(root, ctx) {
 
   root.append(
     h('div', {class: 'grid cols-2'},
-      card({title: 'Power', ic: 'power'}, h('div', {class: 'stack'}, h('p', {class: 'muted small'}, 'Restarting or shutting down stops running tasks and unloads all models.'),
-        h('div', {class: 'row wrap'}, btn('Restart', restartDevice, {icon: 'rotate'}), btn('Shut down', shutdownDevice, {icon: 'power', kind: 'danger'})))),
+      h('div', {class: 'stack'}, card({title: 'Power', ic: 'power'}, h('div', {class: 'stack'}, h('p', {class: 'muted small'}, 'Restarting or shutting down stops running tasks and unloads all models.'),
+        h('div', {class: 'row wrap'}, btn('Restart', restartDevice, {icon: 'rotate'}), btn('Shut down', shutdownDevice, {icon: 'power', kind: 'danger'})))), cleanupCard(ctx)),
       firmwareCard(ctx)),
     h('div', {class: 'grid cols-2'}, S.health?.remote ? null : panelUpdateCard(ctx), cliCard),
     h('div', {class: 'grid cols-2'},
@@ -4184,7 +4178,7 @@ function viewSystem(root, ctx) {
     const s = S.health?.settings || {};
     if (S.health?.remote) { clear(settingsBody).append(h('p', {class: 'muted'}, 'Panel settings can only be changed on the computer running the panel.')); return; }
     const fields = [
-      ['device_address', 'Device address', s.device_address, 'e.g. 192.168.1.50. Leave empty to use the tiiny CLI’s connected device.'],
+      ['device_address', 'Device address', s.device_address, 'Leave empty to use the tiiny CLI’s connected device.'],
       ['device_port', 'Device port', s.device_port, 'Default 80.'],
     ];
     const inputs = {};
@@ -4197,7 +4191,7 @@ function viewSystem(root, ctx) {
       try { S.health = await api('/api/settings', {method: 'POST', body}); toast('Settings saved', 'ok'); renderSettings(); refreshOverview(); refreshModels(); }
       catch (err) { toast('Couldn’t save settings', 'err', {detail: err.message}); }
     }},
-      h('div', {class: 'form-row'}, fields.map(([k, label, value, hint]) => { inputs[k] = h('input', {class: 'input', value: value || '', placeholder: hint.split('.')[0]}); return h('div', {class: 'field'}, h('label', {}, label), inputs[k], h('small', {class: 'hint'}, hint)); })),
+      h('div', {class: 'form-row'}, fields.map(([k, label, value, hint]) => { inputs[k] = h('input', {class: 'input', value: value || '', placeholder: k === 'device_port' ? '80' : '192.168.1.50'}); return h('div', {class: 'field'}, h('label', {}, label), inputs[k], h('small', {class: 'hint'}, hint)); })),
       h('div', {class: 'field'}, h('label', {}, 'API key override'), keyInput, h('small', {class: 'hint'}, 'Stored in ~/.config/tiiny-ui/settings.json (readable only by you).')),
       h('p', {class: 'muted small'}, 'For safety, the tiiny program and its config file can only be chosen when you start the panel: ',
         h('code', {}, 'python3 tiiny_ui.py --tiiny PATH --cli-config FILE'), '.'),
@@ -4220,7 +4214,8 @@ function viewSystem(root, ctx) {
 
   (S.health ? Promise.resolve() : refreshHealth()).then(() => { if (ctx.alive()) renderSettings(); });
   loadAgents();
-  if (ctx.query.get('section') === 'agent-tools') setTimeout(() => $('#agent-tools-card')?.scrollIntoView?.({block: 'start', behavior: 'smooth'}), 60);
+  const section = {'agent-tools': '#agent-tools-card', firmware: '#firmware-card', cleanup: '#cleanup-card'}[ctx.query.get('section')];
+  if (section) setTimeout(() => $(section)?.scrollIntoView?.({block: 'start', behavior: 'smooth'}), 60);
 }
 
 /* System → Decision models: which model the panel's features ask, and a pill for each feature (tiinyui/decide.py). */
@@ -4497,6 +4492,7 @@ async function init() {
   buildNav();   // phones: leave out the pages that only work on the computer; System: a dot when an update is out
   window.addEventListener('hashchange', route);   // only now: a page drawn before the session token arrives gets refused
   route();
+  if (S.health?.converting) Converting.follow(S.health.converting);   // a model is being converted: say so when it's done, wherever you are
   refreshOverview().then(() => { if (S.state === 'online' && !S.modelsAt) refreshModels(); });
   setInterval(() => { if (!document.hidden && S.view !== 'dashboard') refreshOverview(); }, 20000);
 }

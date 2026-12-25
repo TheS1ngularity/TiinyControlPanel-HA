@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.7.1-ha1
+- Tiiny Control Panel 1.7.1. What's new in the panel: https://github.com/0xStian/tiiny-control-panel/releases/tag/v1.7.1
+
 ## 1.5.1-ha1
 - Tiiny Control Panel 1.5.1. What's new in the panel: https://github.com/0xStian/tiiny-control-panel/releases/tag/v1.5.1
 

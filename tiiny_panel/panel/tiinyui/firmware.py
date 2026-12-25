@@ -49,10 +49,34 @@ PHASES = {  # the device's steps, in the order an update goes through them
 TIMEOUT = 8
 POLL = 2.0
 AWAY_LIMIT = {"download": 10 * 60, "install": 45 * 60}  # how long the device may be out of reach in each step
+GUIDE = "https://help.tiiny.ai/#/first"   # "Update your Tiiny Pocket": the script Tiiny gives out for older versions
+SELF_UPDATE = "0.1.61"   # from here on a Tiiny can install newer versions itself; Tiiny's word of 2026-12-22
 
 
 def _vkey(v) -> tuple:
     return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:4])
+
+
+def older(version, than) -> bool:
+    """Is this TiinyOS version older than that one? One that isn't known isn't."""
+    return bool(_vkey(version)) and _vkey(version) < _vkey(than)
+
+
+_VERSIONS = {}   # device address -> (when asked, version)
+
+
+def current_version(info) -> str:
+    """The TiinyOS service version the device runs, "" when it doesn't say. Asked once a minute at most."""
+    at, known = _VERSIONS.get(info["address"], (0, ""))
+    if known and abs(time.time() - at) < 60:
+        return known
+    try:
+        status, vers = _call(info, "GET", "/api/v2/versions")
+    except DeviceError:
+        return ""
+    v = str(vers.get("current_version") or "") if status == 200 and isinstance(vers, dict) else ""
+    _VERSIONS[info["address"]] = (time.time(), v)
+    return v
 
 
 def _num(v):
@@ -133,7 +157,7 @@ def status(info, job_id: str = "") -> dict:
     """What the Firmware card shows. service is "none" on devices whose updates still go through the CLI."""
     st, vers = _call(info, "GET", "/api/v2/versions")
     if st == 404:
-        return {"service": "none", "reachable": True}
+        return {"service": "none", "reachable": True, "guide": GUIDE}
     vers = vers if isinstance(vers, dict) else {}
     dev = _ok(info, "GET", "/api/v2/device") or {}
     dev = dev if isinstance(dev, dict) else {}
@@ -143,6 +167,7 @@ def status(info, job_id: str = "") -> dict:
         s2, data = _call(info, "GET", f"/api/v2/jobs/{urllib.parse.quote(job_id)}")
         finished = describe(data) if s2 == 200 else None
     current = str(vers.get("current_version") or (dev.get("versions") or {}).get("current") or "")
+    _VERSIONS[info["address"]] = (time.time(), current)
     offered = (vers.get("version_selection") or {}).get("target_versions") or []
     targets = sorted({str(v) for v in offered if _vkey(v) > _vkey(current)}, key=_vkey, reverse=True)  # upgrades only
     latest = str(vers.get("published_target") or vers.get("latest") or "")
@@ -158,6 +183,9 @@ def status(info, job_id: str = "") -> dict:
         blocked = str(gate.get("reason") or "Your Tiiny needs attention before it can update.")
     elif admission not in (None, "ready"):
         blocked = "Your Tiiny isn't ready to update right now. Try again in a minute."
+    by_guide = older(current, SELF_UPDATE) and not (latest and older(latest, SELF_UPDATE))
+    if by_guide and latest and not blocked:
+        blocked = f"TiinyOS {current} can't install {latest} by itself. Tiiny has a guide with an update script for this step."
     allowed = dev.get("allowed_actions") if isinstance(dev.get("allowed_actions"), list) else []
     pend = dev.get("pending_activation")
     asked = pend.get("reboot_requests") if isinstance(pend, dict) else None
@@ -175,6 +203,7 @@ def status(info, job_id: str = "") -> dict:
         "restart_requested": bool(asked),
         "reboot_pending": bool(dev.get("reboot_pending")),
         "blocked": blocked,
+        "guide": GUIDE if by_guide else "",
         "can_install": bool(latest) and not job and not blocked and {"download", "install"} <= set(allowed) and activity in (None, "idle"),
         "can_reboot": "reboot" in allowed,
         "job": job, "finished_job": finished,

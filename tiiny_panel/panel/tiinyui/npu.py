@@ -85,6 +85,16 @@ def forget_models():
     _models["at"] = 0.0
 
 
+def uses_tools(m: dict):
+    """True or False if the Tiiny's entry for a model says whether it can use tools, else None."""
+    about = m.get("import_metadata")
+    for key in ("manifest", "source"):   # the label of a model that the panel converted
+        about = about.get(key) if isinstance(about, dict) else None
+    if isinstance(about, dict) and isinstance(about.get("tools"), bool):
+        return about["tools"]
+    return True if "Tool Use" in str(m.get("supported") or "") else None
+
+
 def state(info) -> dict:
     """Loaded (ready) models, the ones still loading, the busy ones, and the card's memory."""
     ready = set(device.running_ids(info))

@@ -6,8 +6,8 @@ stand-ins around it:
   - a proxy that behaves like Home Assistant Ingress: strips the path prefix, adds X-Ingress-Path, and sends request
     bodies in chunks without a Content-Length;
   - a fake Tiiny that starts out locked.
-Then it checks each edit: sign-in trust, saving through chunked bodies, the gateway's host check, auto-unlock, and
-(with --browser) that every page loads inside a frame with no request escaping the prefix.
+Then it checks each edit: sign-in trust, what a device with limited access is refused, saving through chunked bodies, the
+gateway's host check, auto-unlock, and (with --browser) that every page loads inside a frame with no request escaping the prefix.
 
 Run: python3 tests/smoke.py [--browser] [--panel DIR]      (--browser needs: pip install playwright; playwright install chromium)
 """
@@ -188,6 +188,7 @@ def start_panel(app: Path, work: Path, name: str = "main", key: str = "test-key"
     log = open(work / f"panel-{name}.log", "w")
     proc = subprocess.Popen([sys.executable, str(app / "tiiny_ui.py"), "--server", "--no-browser", "--port", str(P_PANEL),
                              "--gateway-port", str(P_GATEWAY)], env=env, stdout=log, stderr=subprocess.STDOUT)
+    proc.panel_env = env
     for _ in range(60):
         try:
             if call("GET", f"http://127.0.0.1:{P_PANEL}/__tiiny__")[0] == 200:
@@ -217,6 +218,35 @@ def gateway_status(base, token, host):
     return conn.getresponse().status, addr
 
 
+def direct(method, path, token="", cookie=""):
+    """A request to the panel's own port, past the Ingress stand-in: (status, text, the cookie it sets)."""
+    conn = http.client.HTTPConnection("127.0.0.1", P_PANEL, timeout=30)
+    headers = {"X-Tiiny-Token": token, **({"Cookie": cookie} if cookie else {})}
+    conn.request(method, path, b"{}" if method == "POST" else None, {"Content-Type": "application/json", **headers})
+    r = conn.getresponse()
+    out = r.status, r.read().decode("utf-8", "replace"), (r.getheader("Set-Cookie") or "").split(";")[0]
+    conn.close()
+    return out
+
+
+OWNERS_ONLY = (("GET", "/api/ha/autoload"), ("POST", "/api/ha/autoload"), ("GET", "/api/convert"), ("POST", "/api/convert/install"),
+               ("GET", "/api/tailscale"), ("POST", "/api/tailscale/login"), ("POST", "/api/settings"), ("GET", "/api/device/key"),
+               ("GET", "/api/gateway"))
+
+
+def sign_in_checks(app, proc, token):
+    """The panel's own port: nothing without a sign-in, and a device with limited access doesn't get the owner's routes."""
+    got = {f"{m} {p}": direct(m, p, token)[0] for m, p in (*OWNERS_ONLY, ("POST", "/api/import/check"), ("GET", "/api/cleanup"))}
+    check(set(got.values()) == {401}, "without a sign-in the panel's own port refuses the API", str(got))
+    said = subprocess.run([sys.executable, str(app / "tiiny_ui.py"), "pair", "--limited"], env=proc.panel_env, capture_output=True, text=True, timeout=60).stdout
+    code = said.split("/pair?code=")[1].split()[0] if "/pair?code=" in said else ""
+    cookie = direct("GET", "/pair?code=" + code)[2]
+    status, text, _ = direct("GET", "/api/health", token, cookie)
+    check(status == 200 and json.loads(text).get("role") == "limited", "a device can sign in with limited access", f"HTTP {status}")
+    got = {f"{m} {p}": direct(m, p, token, cookie)[0] for m, p in OWNERS_ONLY}
+    check(set(got.values()) == {403}, "with limited access the owner's routes are refused, the add-on's own too", str(got))
+
+
 def browser_pass():
     from playwright.sync_api import sync_playwright
     bad = []
@@ -236,6 +266,11 @@ def browser_pass():
                 frame.evaluate("h => { location.hash = h; }", r)
                 page.wait_for_timeout(600)
             page.wait_for_timeout(1000)
+            frame.evaluate("h => { location.hash = h; }", "#/models")
+            page.wait_for_timeout(600)
+            frame.click("[role=tab]:has-text('Convert a model')")
+            page.wait_for_timeout(1500)
+            check(frame.is_visible("#cv-what") and frame.is_visible("text=For experts"), "Models: the page for converting a model loads its data")
             frame.click("#ha-autoload-btn")
             page.wait_for_timeout(1500)
             boxes = frame.eval_on_selector_all("#ha-autoload input[type=checkbox]", "els => els.map(e => e.checked)")
@@ -272,6 +307,7 @@ def main():
         check(saved, "a setting sent as a chunked body is saved", f"HTTP {code}")
         code, text = call("GET", base + "/api/health", headers={"X-Tiiny-Token": token})
         check(code == 200 and json.loads(text).get("role") == "owner", "an Ingress visitor has full access")
+        sign_in_checks(app, proc, token)
         for host, want, what in (("", 401, "its own address"), ("10.9.8.7:%d" % P_GATEWAY, 401, "another numeric address"),
                                  ("[fd00::1]:%d" % P_GATEWAY, 401, "an IPv6 address"), ("evil.example:%d" % P_GATEWAY, 403, "a host name")):
             got, info = gateway_status(base, token, host)

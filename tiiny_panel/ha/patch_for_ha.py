@@ -60,8 +60,8 @@ edit(ui, '''            if self.server_mode():  # server mode: every device sign
 edit(ui, '''            if method != "GET" and origin and self.server.check_host and not self.host_ok(''',
      '''            if method != "GET" and origin and not ingress and self.server.check_host and not self.host_ok(''')
 
-edit(ui, '''from tiinyui.settings import Settings
-''', '''from tiinyui.settings import Settings
+edit(ui, '''from tiinyui.settings import FOUND_OUT, Settings
+''', '''from tiinyui.settings import FOUND_OUT, Settings
 from tiinyui import ha_watch
 ''')
 
@@ -87,7 +87,10 @@ edit(ui, '''    def api_models_borrowed(self, q):
     def api_models_borrowed(self, q):
 ''')
 
-edit(ui, '''                 "/api/apps", "/api/gateway")''', '''                 "/api/apps", "/api/gateway", "/api/ha/")''')
+# Devices with limited access don't get those two routes. The whole end of the panel's own list stands here, so a release that
+# changes the list stops the build and somebody looks at it.
+edit(ui, '''                 "/api/apps", "/api/gateway", "/api/tailscale", "/api/convert")''',
+     '''                 "/api/apps", "/api/gateway", "/api/tailscale", "/api/convert", "/api/ha/")''')
 
 index = app / "static" / "index.html"
 text = index.read_text(encoding="utf-8")

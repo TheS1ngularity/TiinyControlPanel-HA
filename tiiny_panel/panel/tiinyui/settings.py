@@ -23,6 +23,7 @@ DEFAULTS = {
     "npu_footprints": {},         # model id -> NPU memory (MB) the panel measured when it loaded
     "search_engine": "duckduckgo",  # agent web search: duckduckgo | brave | searxng (see websearch.py)
     "search_brave_key": "",       # Brave Search API key (secret: never sent to the page)
+    "hf_token": "",               # Hugging Face token for models you have to agree to (secret: only sent to huggingface.co, see convert/)
     "search_searxng_url": "",     # your SearXNG server, e.g. http://192.168.1.20:8080
     "agent_tools_off": [],        # agent tools switched off under System → Agent tools (tool names, or "history")
     "decision_model": "",         # the decision model features use ("" = a loaded one, else the smallest; see decide.py)
@@ -32,7 +33,14 @@ DEFAULTS = {
     "gateway_port": 8766,
     "gateway_lan": False,         # also listen on this computer's network address, for apps on other computers
     "gateway_keyless_ollama": False,  # let Ollama apps that can't send a key use chat and embeddings, from this computer only
+    "tailscale_auto": True,       # reach your Tiiny over Tailscale when it doesn't answer at its usual address (route.py)
+    "tailscale_address": "",      # its Tailscale address, once remote access is on; the panel finds it out by itself
+    "tailscale_home": "",         # ...the usual address that goes with it
+    "tailscale_id": "",           # ...and which Tiiny that is: the key is only sent to this one
+    "tailscale_serial": "",
 }
+# What the panel finds out about your Tiiny by itself: not a setting to change, never sent to the page, not in backups.
+FOUND_OUT = ("tailscale_address", "tailscale_home", "tailscale_id", "tailscale_serial")
 
 
 class Settings:
@@ -105,4 +113,7 @@ class Settings:
         brave = d.pop("search_brave_key")
         d["search_brave_key_set"] = bool(brave)
         d["search_brave_key_hint"] = mask(brave)
+        d["hf_token_set"] = bool(d.pop("hf_token"))
+        for k in FOUND_OUT:
+            d.pop(k)
         return d

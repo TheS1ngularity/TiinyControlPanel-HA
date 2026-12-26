@@ -741,6 +741,8 @@ class Handler(httpbody.ClosingHandler, BaseHTTPRequestHandler):
             caps.append("vision")
         if (m.get("thinking") or {}).get("supported"):
             caps.append("thinking")
+        if npu.uses_tools(m):
+            caps.append("tools")   # some apps only offer their agent mode with models that say so
         self.send_json(200, {"modelfile": "", "parameters": "", "template": "", "license": "",
                              "details": {"parent_model": "", "format": "", "family": arch, "families": [arch],
                                          "parameter_size": m.get("params") or "", "quantization_level": ""},

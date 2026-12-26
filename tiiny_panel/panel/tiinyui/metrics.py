@@ -19,7 +19,7 @@ import urllib.parse
 from collections import deque
 from pathlib import Path
 
-from . import activity, device
+from . import activity, device, tailnet
 from .common import BORROWED, USAGE
 
 SAMPLE_EVERY = 5
@@ -128,6 +128,10 @@ class Metrics:
                 self.borrowed_check()
             except Exception as e:  # noqa: BLE001
                 self.last_error = f"borrowed models: {e}"
+            try:
+                tailnet.watch(self.devconn)
+            except Exception as e:  # noqa: BLE001
+                self.last_error = f"tailscale: {e}"
             if n % 12 == 0:
                 try:
                     self.idle_check()

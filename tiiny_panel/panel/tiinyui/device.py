@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .common import BORROWED, USAGE, BadRequest, DeviceError, atomic_write, clamp_int, error_message, guess_mime, host_only, mask
+from .route import CONNECT_MOST, CONNECT_WAIT, Route, why
 
 if TYPE_CHECKING:
     from .settings import Settings
@@ -47,16 +48,19 @@ DISCOVERY_TOKEN = b"GADGET_DISCOVER_V1"
 
 
 class DeviceConn:
-    """Where the device is and which key to use: page settings first, then the CLI's config."""
+    """Where the device is and which key to use: page settings first, then the CLI's config. When the device doesn't
+    answer there, its Tailscale address, if the panel knows one (route.py)."""
 
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.route = Route(settings)
 
     def cli_config_path(self) -> Path:
         p = self.settings.get("cli_config")
         return Path(os.path.expanduser(p)) if p else CLI_CONFIG_DEFAULT
 
-    def resolve(self) -> dict:
+    def place(self) -> dict:
+        """The usual address, the key, and where they come from: what's set up, without asking any device."""
         s = self.settings
         address, key = s.get("device_address"), s.get("api_key")
         sources = {"address": "settings" if address else "", "key": "settings" if key else ""}
@@ -70,17 +74,30 @@ class DeviceConn:
             key = str(acct.get("authKey") or acct.get("auth_key") or cfg.get("api_key") or "")
             sources["key"] = "tiiny CLI config" if key else ""
         return {
-            "address": host_only(address) or address.strip(),
-            "port": clamp_int(s.get("device_port") or 80, 1, 65535, 80),
+            "usual": host_only(address) or address.strip(),
+            "usual_port": clamp_int(s.get("device_port") or 80, 1, 65535, 80),
             "key": key,
             "sources": sources,
             "cli_config": str(cfg_path),
         }
 
+    def resolve(self) -> dict:
+        """The same, with the address requests go to now: "address", "port", "via" and "hold" (see route.py). "now"
+        asks again: a song or an index takes minutes, and you may have left the house meanwhile."""
+        p = self.place()
+
+        def now():
+            return self.route.pick(p["usual"], p["usual_port"])
+        away = self.route.known(p["usual"])
+        return {**p, **now(), "now": now, "again": self.route.again, "away": away, "id": self.settings.get("tailscale_id") if away else ""}
+
     @staticmethod
-    def public(info: dict) -> dict:
-        return {"address": info["address"], "port": info["port"], "key_set": bool(info["key"]),
-                "key_hint": mask(info["key"]), "sources": info["sources"], "cli_config": info["cli_config"]}
+    def public(info: dict, limited: bool = False) -> dict:
+        """What the page may know. A device with limited access isn't told the Tailscale address."""
+        away = info.get("via") == "tailscale"
+        return {"address": "Tailscale" if away and limited else info["address"], "port": info["port"],
+                "via": info.get("via") or "", "usual": info.get("usual") or info["address"], "hold": info.get("hold") or "",
+                "key_set": bool(info["key"]), "key_hint": mask(info["key"]), "sources": info["sources"], "cli_config": info["cli_config"]}
 
 
 def read_cli_config(path: Path) -> dict:
@@ -151,15 +168,37 @@ def build_path(path, query=None) -> str:
     return path
 
 
+def _connect(info, port, timeout):
+    """A connection to where the device is now (see route.py), with nothing sent yet: (connection, address, port)."""
+    for last in (False, True):
+        at = info["now"]() if info.get("now") else info
+        if at.get("hold"):   # neither the key nor anything else goes there
+            raise DeviceError(why(at["hold"], info["usual"], info.get("away") or ""))
+        there = (at["address"], port or at["port"])
+        conn = http.client.HTTPConnection(*there, timeout=min(timeout, CONNECT_WAIT if at.get("via") else CONNECT_MOST))
+        try:
+            conn.connect()
+            conn.sock.settimeout(timeout)
+            return (conn, *there)
+        except OSError as e:
+            conn.close()
+            if last or not at.get("via") or not info["again"](at):
+                raise DeviceError(_unreached(*there, e))
+
+
+def _unreached(addr, port, e) -> str:
+    reason = "timed out" if isinstance(e, (socket.timeout, TimeoutError)) else str(e) or e.__class__.__name__
+    return f"Couldn't reach the device at {addr}:{port}: {reason}"
+
+
 def device_open(info, service, method, path, *, body=None, headers=None, timeout=30):
     """Send a request to the device. Returns (connection, response); close the connection."""
     if service not in SERVICES:
         raise BadRequest(f"Unknown device service {service!r}")
-    addr = info["address"]
-    if not addr:
+    if not info["address"]:
         raise DeviceError("No device is set up yet. Connect one under Network, or run `tiiny connect <ip>`.")
     port_override, host_header = SERVICES[service]
-    port = port_override or info["port"]
+    conn, addr, port = _connect(info, port_override, timeout)
     hdrs = {"Accept": "application/json", "User-Agent": f"TiinyUI/{VERSION}"}
     hdrs.update(headers or {})
     if host_header:
@@ -169,14 +208,14 @@ def device_open(info, service, method, path, *, body=None, headers=None, timeout
         hdrs["Host"] = (f"[{bare}]" if ":" in bare else bare) + ("" if port == 80 else f":{port}")
     if service != "discovery" and info["key"]:
         hdrs.setdefault("Authorization", "Bearer " + info["key"])
-    conn = http.client.HTTPConnection(addr, port, timeout=timeout)
     try:
+        if info.get("opened"):   # whoever asks wants to be able to cut it off (convert/send.py, Line)
+            info["opened"](conn.sock)
         conn.request(method, path, body=body, headers=hdrs)
         return conn, conn.getresponse()
     except (OSError, http.client.HTTPException) as e:
         conn.close()
-        reason = "timed out" if isinstance(e, (socket.timeout, TimeoutError)) else str(e) or e.__class__.__name__
-        raise DeviceError(f"Couldn't reach the device at {addr}:{port}: {reason}")
+        raise DeviceError(_unreached(addr, port, e))
 
 
 def device_json(info, service, method, path, *, body=None, timeout=10):

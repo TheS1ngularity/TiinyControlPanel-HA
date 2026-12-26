@@ -95,7 +95,7 @@ def password_login(devconn, settings, pw: str) -> str:
     where the panel and Tiiny's tool both read it. Raises BadRequest when the Tiiny refuses the password."""
     info = devconn.resolve()
     got = device.grant_key(info, pw)
-    device.save_cli_key(devconn.cli_config_path(), got["key"], info["address"])
+    device.save_cli_key(devconn.cli_config_path(), got["key"], info["usual"])   # not "address": that can be its Tailscale one
     if settings.get("api_key"):   # a key typed under System → Settings would win over the new one
         settings.update({"api_key": ""})
     return got["key"]

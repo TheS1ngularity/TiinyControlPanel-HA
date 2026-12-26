@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import mimetypes
 import os
@@ -19,6 +20,10 @@ class BadRequest(Exception):
 
 class DeviceError(Exception):
     """The device could not be reached or isn't configured."""
+
+
+def disk_full(e) -> bool:
+    return isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT)
 
 
 def first_line(text: str) -> str:

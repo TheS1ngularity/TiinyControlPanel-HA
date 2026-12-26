@@ -36,7 +36,7 @@ KINDS = (
 )
 PANEL_APP = "Tiiny Control Panel"            # the name the panel's own requests carry on the device
 STUDIO_JOBS = {"music", "model3d", "video"}  # the device works on these after the request has returned
-NOT_DEVICE_JOBS = {"command", "update", "backup"}  # jobs that run on this computer, not on the Tiiny
+NOT_DEVICE_JOBS = {"command", "update", "backup", "convert"}  # jobs that run on this computer, not on the Tiiny
 APPS_EVERY = 300                              # seconds between fetches of the device's app list
 ROUTE = re.compile(r"[\w\-/?=&.%]{1,200}")
 

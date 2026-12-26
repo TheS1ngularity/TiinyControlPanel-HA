@@ -332,6 +332,10 @@ class Turn:
     def _models(self):
         return npu.models(self.info())
 
+    def _has_tools(self, model) -> bool:
+        """Only a model that is known not to use tools goes without them."""
+        return npu.uses_tools(next((m for m in self._models() if m["id"] == model), {})) is not False
+
     def _decision_on(self, feature) -> bool:
         if feature in (self.env.settings.get("decisions_off") or []):
             return False
@@ -487,13 +491,16 @@ class Turn:
                 parts.append("Relevant passages from the user’s Vault (cite them like [n] when you use them):\n\n" + "\n\n".join(lines))
             else:
                 self.note("Your Vault had nothing related to this message." if found else "Your Vault had no passages related to this message.")
-        if chat.get("agent") and self._decision_on("agent_tools"):
+        agent = chat.get("agent") and self._has_tools(model)
+        if chat.get("agent") and not agent:
+            self.note("This model can’t use tools, so it answers without them.")
+        if agent and self._decision_on("agent_tools"):
             self.status("Choosing tools…" if self._decision_loaded() else "Getting the decision model ready…")
             pick = self._pick_tools(ctx)
             if pick:
                 ctx.tool_groups = pick["keep"]
                 self.note(pick["note"])
-        if chat.get("agent"):
+        if agent:
             parts += self._agent_instructions(ctx)
         self.meta(sources=asst["meta"]["sources"])
         self.status("")
@@ -523,7 +530,7 @@ class Turn:
                 body["depth"] = opts["level"]
                 if not opts["toggleable"]:
                     body["thinking"] = True
-        if chat.get("agent"):
+        if agent:
             res = self._agent(body, ctx)
         else:
             res = self._stream(body)
